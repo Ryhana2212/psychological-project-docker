@@ -13,4 +13,8 @@ __pycache__/
 *.db-*
 data/
 .cache/
-!chroma_books_v3/chroma.sqlite3
+clean_books_md/
+test_rag.py
+!chroma_psych_db/chroma.sqlite3
+agent_eval_report.md
+agent_eval_*.md

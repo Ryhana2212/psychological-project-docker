@@ -542,6 +542,11 @@
             white-space: pre-wrap;
         }
 
+        .bubble[dir="rtl"] {
+            direction: rtl;
+            text-align: right;
+        }
+
         .user .bubble {
             background: var(--user);
             border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
@@ -797,7 +802,7 @@
         .auth-submit { width: 100%; margin-top: 20px; border: 0; border-radius: 9px; padding: 12px; background: var(--accent); color: var(--accent-ink); font-weight: 700; }
         .auth-switch { width: 100%; margin-top: 14px; border: 0; background: transparent; color: var(--accent); font-size: 13px; }
         .auth-error { min-height: 20px; color: #d07766; font-size: 12px; margin-top: 8px; }
-        .token-meter { text-align: right; padding: 4px 8px 0; font-size: 10px; color: var(--muted); }
+        .token-meter { text-align: right; white-space: pre-line; line-height: 1.45; padding: 4px 8px 0; font-size: 10px; color: var(--muted); }
         .token-meter.limit { color: #d07766; font-weight: 700; }
         .logout-btn { background: transparent; border: 1px solid var(--line); border-radius: 99px; padding: 7px 11px; color: var(--muted); font-size: 12px; }
         #accountEmail::before { display: none; }
@@ -934,7 +939,7 @@
                             aria-label="Your message"></textarea>
                         <button class="send" id="sendButton" type="submit" aria-label="Send message">↑</button>
                     </div>
-                    <div class="token-meter" id="tokenMeter" aria-live="polite">0 / 700 estimated input tokens · replies up to 700 tokens</div>
+                    <div class="token-meter" id="tokenMeter" aria-live="polite">Message: 0 / 700 estimated tokens</div>
                     <div class="hint" id="inputHint">Take your time · Enter to send · Shift + Enter for a new line</div>
                 </form>
             </section>
@@ -961,6 +966,8 @@
 
         let chats = [];
         let language = 'en';
+        let dailyUsage = null;
+        let dailyUsageRefreshTimer = null;
 
         const copy = {
             en: {
@@ -1052,19 +1059,54 @@
 
         function updateTokenMeter() {
             const estimated = Math.ceil(input.value.length / 3);
-            const reached = estimated >= MAX_MESSAGE_TOKENS;
+            const messageLimitReached = estimated >= MAX_MESSAGE_TOKENS;
+            const remaining = dailyUsage ? dailyUsage.daily_tokens_remaining : null;
+            const dailyLimitReached = remaining !== null && remaining <= 0;
+            const messageExceedsDailyRemaining = remaining !== null && estimated > remaining;
             const meter = document.getElementById('tokenMeter');
-            meter.classList.toggle('limit', reached);
+            meter.classList.toggle('limit', messageLimitReached || dailyLimitReached || messageExceedsDailyRemaining);
+            const localizedNumber = value => Number(value).toLocaleString(language === 'ar' ? 'ar' : 'en');
             if (language === 'ar') {
-                meter.textContent = reached
-                    ? `وصلت إلى حد الرسالة البالغ ٧٠٠ رمز تقريبًا. اختصر رسالتك للإرسال. (${estimated} / ٧٠٠)`
-                    : `${estimated} / ٧٠٠ رمز إدخال تقريبًا · الرد حتى ٧٠٠ رمز`;
+                const messageLine = messageLimitReached
+                    ? `تجاوزت حد الرسالة: ${localizedNumber(estimated)} / ٧٠٠ رمز تقريبي.`
+                    : `الرسالة: ${localizedNumber(estimated)} / ٧٠٠ رمز تقريبي`;
+                const dailyLine = dailyUsage
+                    ? dailyLimitReached
+                        ? `وصلت إلى حد اليوم. يتجدد عند منتصف الليل (${dailyUsage.timezone}).`
+                        : messageExceedsDailyRemaining
+                            ? `المتبقي اليوم ${localizedNumber(remaining)} رمز تقريبي؛ اختصر رسالتك.`
+                            : `اليوم: ${localizedNumber(dailyUsage.daily_tokens_used)} / ${localizedNumber(dailyUsage.daily_token_limit)} · المتبقي ${localizedNumber(remaining)}`
+                    : 'جارٍ تحميل حد الاستخدام اليومي…';
+                meter.textContent = `${messageLine}\n${dailyLine}`;
             } else {
-                meter.textContent = reached
-                    ? `You’ve reached the 700-token message limit. Shorten your message to send it. (${estimated} / 700)`
-                    : `${estimated.toLocaleString()} / 700 estimated input tokens · replies up to 700 tokens`;
+                const messageLine = messageLimitReached
+                    ? `Message limit: ${localizedNumber(estimated)} / 700 estimated tokens.`
+                    : `Message: ${localizedNumber(estimated)} / 700 estimated tokens`;
+                const dailyLine = dailyUsage
+                    ? dailyLimitReached
+                        ? `Daily limit reached · resets at midnight (${dailyUsage.timezone}).`
+                        : messageExceedsDailyRemaining
+                            ? `Only ${localizedNumber(remaining)} estimated tokens remain today; shorten your message.`
+                            : `Today: ${localizedNumber(dailyUsage.daily_tokens_used)} / ${localizedNumber(dailyUsage.daily_token_limit)} · ${localizedNumber(remaining)} left`
+                    : 'Loading daily token allowance…';
+                meter.textContent = `${messageLine}\n${dailyLine}`;
             }
-            sendButton.disabled = busy || reached;
+            sendButton.disabled = busy || messageLimitReached || dailyLimitReached || messageExceedsDailyRemaining;
+        }
+
+        async function refreshDailyTokenUsage() {
+            const response = await fetch('/token-usage');
+            if (!response.ok) throw new Error('Could not load today’s token allowance.');
+            dailyUsage = await response.json();
+            if (dailyUsageRefreshTimer) clearTimeout(dailyUsageRefreshTimer);
+            const resetDelay = Date.parse(dailyUsage.daily_reset_at) - Date.now() + 1000;
+            if (resetDelay > 0) {
+                dailyUsageRefreshTimer = setTimeout(
+                    () => refreshDailyTokenUsage().catch(() => {}),
+                    resetDelay
+                );
+            }
+            updateTokenMeter();
         }
 
         document.getElementById('authModeToggle').addEventListener('click', () => {
@@ -1161,6 +1203,7 @@
             });
 
             renderHistory();
+            updateTokenMeter();
 
             try {
                 localStorage.setItem('reflection-language', next);
@@ -1318,7 +1361,8 @@
             const bubble = document.createElement('div');
             bubble.className = 'bubble';
             bubble.textContent = text;
-            bubble.dir = 'auto';
+            const containsArabic = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text);
+            bubble.dir = containsArabic ? 'rtl' : 'auto';
 
             turn.append(who, bubble);
             messages.appendChild(turn);
@@ -1432,7 +1476,11 @@
         async function sendMessage(value) {
             const message = value.trim();
             if (!message || busy) return;
-            if (Math.ceil(message.length / 3) >= MAX_MESSAGE_TOKENS) {
+            const estimatedTokens = Math.ceil(message.length / 3);
+            if (
+                estimatedTokens >= MAX_MESSAGE_TOKENS ||
+                (dailyUsage && estimatedTokens > dailyUsage.daily_tokens_remaining)
+            ) {
                 updateTokenMeter();
                 input.focus();
                 return;
@@ -1447,7 +1495,7 @@
             busy = true;
             sendButton.disabled = true;
 
-            const loading = addMessage(language === 'ar' ? 'أفكّر…' : 'Thinking…', 'bot');
+            const loading = addMessage(language === 'ar' ? 'أفكّر…' : 'Thinking…', 'bot', false);
             loading.querySelector('.bubble').classList.add('thinking');
 
             try {
@@ -1463,28 +1511,36 @@
                         input.value = message;
                         updateTokenMeter();
                         throw new Error(language === 'ar'
-                            ? 'وصلت إلى حد الرموز للرسالة أو سياق المحادثة أو الرد. اختصر الرسالة أو ابدأ محادثة جديدة.'
-                            : (data.detail || 'You have reached the token limit. Shorten your message or start a new conversation.'));
+                            ? (data.detail || 'وصلت إلى حد الرسالة أو سياق المحادثة. اختصر الرسالة أو ابدأ محادثة جديدة.')
+                            : (data.detail || 'You have reached the message or conversation context limit. Shorten your message or start a new conversation.'));
+                    }
+                    if (response.status === 429) {
+                        input.value = message;
+                        updateTokenMeter();
                     }
                     throw new Error(data.detail || 'The message could not be sent. Please try again.');
                 }
 
                 threadId = data.thread_id;
+                if (Number.isInteger(data.daily_tokens_used)) {
+                    dailyUsage = {
+                        daily_tokens_used: data.daily_tokens_used,
+                        daily_tokens_remaining: data.daily_tokens_remaining,
+                        daily_token_limit: data.daily_token_limit,
+                        daily_reset_at: data.daily_reset_at,
+                        timezone: data.timezone
+                    };
+                }
                 loading.querySelector('.bubble').textContent = data.reply;
                 loading.querySelector('.bubble').classList.remove('thinking');
 
-                transcript[transcript.length - 1] = { text: data.reply, role: 'bot' };
+                transcript.push({ text: data.reply, role: 'bot' });
                 saveConversation();
             } catch (error) {
+                await refreshDailyTokenUsage().catch(() => {});
                 loading.querySelector('.bubble').textContent =
                     error.message || 'Could not connect. Please try again.';
                 loading.querySelector('.bubble').classList.add('error');
-
-                transcript[transcript.length - 1] = {
-                    text: loading.querySelector('.bubble').textContent,
-                    role: 'bot'
-                };
-                saveConversation();
             } finally {
                 busy = false;
                 updateTokenMeter();
@@ -1574,6 +1630,7 @@
             document.getElementById('accountEmail').textContent = user.email;
             document.getElementById('authScreen').hidden = true;
             document.getElementById('appLayout').hidden = false;
+            await refreshDailyTokenUsage();
             await refreshConversations();
             if (chats.length) openChat(chats[0].id);
             else await startNewSession();

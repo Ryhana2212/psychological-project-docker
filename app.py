@@ -7,6 +7,8 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
+from datetime import date, datetime, time as datetime_time, timedelta
+from zoneinfo import ZoneInfo
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
@@ -19,6 +21,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from agent_core import (
     CHECKPOINT_DB,
     MAX_USER_MESSAGE_TOKENS,
+    ResponseLimitError,
     TokenLimitError,
     close_checkpoint_db,
     delete_thread_data,
@@ -37,6 +40,9 @@ SESSION_COOKIE = "__Host-perspective_session" if COOKIE_SECURE else "perspective
 SESSION_SECONDS = 7 * 24 * 60 * 60
 LEGACY_PASSWORD_ITERATIONS = 390_000
 password_hasher = PasswordHasher(time_cost=2, memory_cost=19 * 1024, parallelism=1)
+DAILY_TOKEN_LIMIT = max(1, int(os.getenv("DAILY_TOKEN_LIMIT", "10000")))
+APP_TIMEZONE_NAME = os.getenv("APP_TIMEZONE", "Asia/Amman").strip()
+APP_TIMEZONE = ZoneInfo(APP_TIMEZONE_NAME)
 
 allowed_hosts_value = os.getenv("ALLOWED_HOSTS", "").strip()
 if IS_PRODUCTION and not allowed_hosts_value:
@@ -104,6 +110,12 @@ def initialize_account_tables():
                 hit_count INTEGER NOT NULL,
                 PRIMARY KEY (bucket, window_start)
             );
+            CREATE TABLE IF NOT EXISTS app_daily_token_usage (
+                user_id INTEGER NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                usage_date TEXT NOT NULL,
+                tokens_used INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, usage_date)
+            );
         """)
         user_columns = {row[1] for row in connection.execute("PRAGMA table_info(app_users)")}
         if "password_scheme" not in user_columns:
@@ -150,7 +162,7 @@ async def add_security_headers(request: Request, call_next):
         "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; "
         "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
-    if request.url.path == "/" or request.url.path.startswith(("/auth/", "/chat", "/new-session", "/conversations")):
+    if request.url.path == "/" or request.url.path.startswith(("/auth/", "/chat", "/new-session", "/conversations", "/token-usage")):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
     if IS_PRODUCTION:
@@ -172,6 +184,11 @@ class ChatRequest(BaseModel):
 class ChatResponse(BaseModel):
     reply: str
     thread_id: str
+    daily_tokens_used: int | None = None
+    daily_tokens_remaining: int | None = None
+    daily_token_limit: int | None = None
+    daily_reset_at: str | None = None
+    timezone: str | None = None
 
 
 def normalized_email(value: str) -> str:
@@ -210,6 +227,76 @@ def enforce_rate_limit(bucket: str, limit: int, window_seconds: int) -> None:
             "DELETE FROM app_rate_limits WHERE window_start < ?",
             (now - 24 * 60 * 60,),
         )
+
+
+def daily_token_window(usage_date=None):
+    today = usage_date or datetime.now(APP_TIMEZONE).date()
+    reset_at = datetime.combine(today + timedelta(days=1), datetime_time.min, tzinfo=APP_TIMEZONE)
+    return today.isoformat(), reset_at
+
+
+def get_daily_token_usage(user_id: int, usage_date=None) -> dict:
+    today_key, reset_at = daily_token_window(usage_date)
+    with database() as connection:
+        row = connection.execute(
+            "SELECT tokens_used FROM app_daily_token_usage WHERE user_id = ? AND usage_date = ?",
+            (user_id, today_key),
+        ).fetchone()
+    used = int(row["tokens_used"]) if row else 0
+    return {
+        "daily_tokens_used": used,
+        "daily_tokens_remaining": max(0, DAILY_TOKEN_LIMIT - used),
+        "daily_token_limit": DAILY_TOKEN_LIMIT,
+        "daily_reset_at": reset_at.isoformat(),
+        "timezone": APP_TIMEZONE_NAME,
+    }
+
+
+def reserve_daily_input_tokens(user_id: int, input_tokens: int) -> str:
+    usage_date, reset_at = daily_token_window()
+    now = datetime.now(APP_TIMEZONE)
+    with database() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT tokens_used FROM app_daily_token_usage WHERE user_id = ? AND usage_date = ?",
+            (user_id, usage_date),
+        ).fetchone()
+        used = int(row["tokens_used"]) if row else 0
+        remaining = max(0, DAILY_TOKEN_LIMIT - used)
+        if input_tokens > remaining:
+            reset_wait = max(1, int(reset_at.timestamp() - time.time()))
+            if remaining == 0:
+                detail = (
+                    f"Your daily limit of {DAILY_TOKEN_LIMIT:,} estimated tokens is reached. "
+                    f"It resets tomorrow at midnight ({APP_TIMEZONE_NAME})."
+                )
+            else:
+                detail = (
+                    f"Only {remaining:,} estimated tokens remain today. Shorten this message "
+                    "or wait until your limit resets tomorrow."
+                )
+            raise HTTPException(
+                status_code=429,
+                detail=detail,
+                headers={"Retry-After": str(reset_wait)},
+            )
+        connection.execute(
+            """INSERT INTO app_daily_token_usage(user_id, usage_date, tokens_used)
+               VALUES (?, ?, ?)
+               ON CONFLICT(user_id, usage_date)
+               DO UPDATE SET tokens_used = tokens_used + excluded.tokens_used""",
+            (user_id, usage_date, input_tokens),
+        )
+        cutoff = (now.date() - timedelta(days=30)).isoformat()
+        connection.execute("DELETE FROM app_daily_token_usage WHERE usage_date < ?", (cutoff,))
+    return usage_date
+
+
+def add_daily_output_tokens(connection, user_id: int, usage_date: str, output_tokens: int) -> None:
+    connection.execute(
+        "UPDATE app_daily_token_usage SET tokens_used = MIN(?, tokens_used + ?) WHERE user_id = ? AND usage_date = ?",
+        (DAILY_TOKEN_LIMIT, output_tokens, user_id, usage_date),
+    )
 
 
 def rate_limit_client_key(request: Request, action: str) -> str:
@@ -260,6 +347,11 @@ def serve_ui():
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/token-usage")
+def token_usage(user: dict = Depends(current_user)):
+    return get_daily_token_usage(user["id"])
 
 
 @app.post("/auth/register")
@@ -414,8 +506,11 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
         ).fetchone()
     if owned is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
+    usage_date = reserve_daily_input_tokens(user["id"], estimate_tokens(text))
     try:
         reply = run_turn(text, thread_id=req.thread_id)
+    except ResponseLimitError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except TokenLimitError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
@@ -437,4 +532,6 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
             "UPDATE app_chats SET title = ?, updated_at = ? WHERE thread_id = ? AND user_id = ?",
             (title, now, req.thread_id, user["id"]),
         )
-    return ChatResponse(reply=reply, thread_id=req.thread_id)
+        add_daily_output_tokens(connection, user["id"], usage_date, estimate_tokens(reply))
+    usage = get_daily_token_usage(user["id"], date.fromisoformat(usage_date))
+    return ChatResponse(reply=reply, thread_id=req.thread_id, **usage)

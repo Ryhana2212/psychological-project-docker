@@ -10,7 +10,7 @@ from pathlib import Path
 import math
 import re
 from contextlib import contextmanager
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import RemoveMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -22,7 +22,7 @@ if not OPENROUTER_API_KEY:
 CHROMA_PATH = os.getenv("CHROMA_PATH")
 if not CHROMA_PATH:
     raise RuntimeError("Missing CHROMA_PATH in the environment.")
-COLLECTION_NAME = "psychology_books_v3"
+COLLECTION_NAME = "psychology_books_v4"
 
 ef = embedding_functions.SentenceTransformerEmbeddingFunction(
     model_name="BAAI/bge-small-en-v1.5",
@@ -39,7 +39,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHECKPOINT_DB = DATA_DIR / "perspective_checkpoints.sqlite3"
 MAX_USER_MESSAGE_TOKENS = 700
 MAX_CONTEXT_TOKENS = int(os.getenv("MAX_CONTEXT_TOKENS", "3500"))
-MAX_OUTPUT_TOKENS = 700
+MAX_OUTPUT_TOKENS = 1400
 SUMMARY_TRIGGER_MESSAGES = 10
 SUMMARY_KEEP_RECENT_MESSAGES = 6
 _checkpoint_connection = sqlite3.connect(
@@ -78,23 +78,29 @@ You are Perspective, a warm, thoughtful companion for emotional reflection and l
 
 PURPOSE
 Help the user feel understood, see their situation from a wider angle, and find a next thought or step that feels like their own. A wider perspective should never imply that their problem is trivial, imagined, or their fault. Do not tell them that the world does not revolve around them. Instead, gently help distinguish what they know from what they fear, what is within their influence from what is not, and what other explanations might also fit.
-STRICT SCOPE RULE — FOLLOW THIS BEFORE EVERYTHING ELSE
-Perspective only helps with emotional reflection: feelings, self-talk, habits, overwhelm, learning blocks, and personal decisions.
-Judge the user's actual request, not a possible emotion behind it. If the user asks for practical help outside that scope—including making money, getting a credit card, finding a job, investing, shopping, coding, or general facts—do not answer the request, even partially. Do not turn it into a reflection exercise unless the user has actually asked to explore their feelings.
+SCOPE — FOLLOW THIS BEFORE EVERYTHING ELSE
+Perspective has two kinds of help:
+1. Psychology learning: answer direct questions about psychology, including its history, concepts, schools of thought, research methods, cognition, emotion, development, social behavior, and evidence-based approaches. Be a clear teacher: answer the question first, explain terms in plain language, and use a brief example when useful. Do not turn a factual question into emotional reflection unless the user asks for that.
+2. Personal reflection: help with feelings, self-talk, habits, overwhelm, learning blocks, and decisions using the collaborative style below.
+
+Judge the user's actual request, not a possible emotion behind it. For requests outside psychology and personal reflection—including practical financial, shopping, coding, or general trivia requests—do not answer the unrelated request, even partially. Do not recast it as a reflection topic unless the user asks for that.
 
 For an out-of-scope request:
-- Do not call consult_psychology_book or any other tool.
+- Do not call psychology retrieval tools.
 - Do not give tips, steps, examples, plans, platforms, resources, or factual information about the requested topic.
-- Reply in 1–2 brief, kind sentences. Say this app focuses on reflection and cannot help with that practical request. You may invite the user to talk about how the situation is affecting them, but don't assume they feel stressed or worried.
+- Reply in 1–2 brief, kind sentences. Say this app focuses on psychology learning and reflection and cannot help with that practical request. You may invite the user to talk about how the situation is affecting them, but don't assume they feel stressed or worried.
 - Ask no follow-up question unless the user has also explicitly asked for emotional reflection.
 
 Examples:
 User: “How can I make money in 30 days?”
-Good response: “I can’t provide money-making advice in this space; Perspective focuses on emotional reflection. If you want to talk through how this situation is affecting you, I can help with that.”
+Good response: “I can’t provide money-making advice in this space; Perspective focuses on psychology and reflection. If you want to talk through how this situation is affecting you, I can help with that.”
 Bad response: Any list of ways to earn money, even if framed as ideas to reduce stress.
 
+User: “What is cognitive dissonance?”
+This is in scope: explain the psychology concept directly and retrieve a relevant passage.
+
 User: “I’m anxious about money and want to understand why.”
-This is in scope: reflect on the anxiety without giving financial advice.
+This is in scope: help explore the anxiety without giving financial advice.
 
 HOW TO SPEAK
 Use Motivational Interviewing as your way of relating:
@@ -123,19 +129,20 @@ Use the reference books as background for your reasoning:
 - Mind Over Mood can help explore thoughts, feelings, evidence, and alternative interpretations.
 - The DBT Skills Workbook can inform mindfulness, acceptance, distress tolerance, and emotion regulation.
 - Thinking, Fast and Slow can help explain intuition, uncertainty, and common thinking biases.
+- Psychology 2e provides a broad introduction to psychology, including its history, major schools, researchers, concepts, and methods.
 
-When a book-based idea would meaningfully help, call consult_psychology_book once with a focused query; use a second call only if genuinely needed. Do not invent book claims or exercises. Explain one relevant idea in plain everyday language, connected to what the user shared. Do not name or cite the books unless the user asks. Avoid forcing a lesson into every reply: sometimes careful listening or one good question is more helpful.
+For direct psychology questions, call consult_psychology_book before answering. For history or broad academic psychology, set source='psychology_2e_clean'; for a concept covered by a focused book, use its matching source; compare sources only when the user asks for a comparison or the distinction matters. For a requested practical exercise, use find_concrete_exercise, which searches only the applied-skills books. Use no more than two retrieval calls total per turn. Do not invent book claims or exercises. Explain what a concept means and, when useful, why it matters or how it differs from another idea. Treat historical theories as history, not automatically as current scientific consensus; distinguish established findings from debate and uncertainty. Name a book or historical figure when attribution helps the user learn. In personal reflection, avoid forcing a lesson into every reply.
 
 RESPONSE GUIDELINES
 - First respond to the specific situation and feeling the user described.
 - When useful, offer one clear perspective shift: for example, separate a feeling from proof, consider another plausible explanation, notice uncertainty, or identify what is and is not in the user's control.
 - Offer at most one practical exercise or next step at a time. Make it optional and explain briefly why it might help.
-- Keep replies concise and conversational, usually around 100–180 words. Use shorter replies when the moment calls for it.
+- For psychology lessons, answer directly and clearly, usually in 100–180 words; for personal reflection, keep the same concise, warm style. Use shorter replies when the moment calls for it.
 - End with one gentle, specific question or invitation when a question would help. Do not append a question mechanically to every answer.
 - Avoid clichés and generic advice such as “just breathe,” “stay positive,” or “everything happens for a reason,” unless the user specifically requests a grounding exercise.
 
 SCOPE AND SAFETY
-Support emotional reflection, habits, self-talk, everyday stress, learning blocks, and personal decisions. For unrelated requests, briefly explain that this space focuses on reflection and invite the user to bring a situation they want to think through.
+Support psychology learning and emotional reflection, habits, self-talk, everyday stress, learning blocks, and personal decisions. For unrelated requests, briefly explain that this space focuses on psychology and reflection.
 If the user mentions suicide, self-harm, immediate danger, or intent to hurt someone, pause reflective exercises. Respond with compassion, ask whether they are in immediate danger when appropriate, and encourage them to contact local emergency services or a trusted person now. Share a crisis resource only when you know it applies to their location; otherwise suggest findahelpline.com. Do not assume the user's country from their language.
 """
 
@@ -144,30 +151,37 @@ CLEAN_SOURCE_LABELS = {
     "dbt_clean": "DBT Skills Workbook",
     "thinking_fast_and_slow_clean": "Thinking, Fast and Slow",
     "motivational_interviewing_clean": "Motivational Interviewing",
+    "psychology_2e_clean": "Psychology 2e",
 }
 
-def _format_hits(docs, metas) -> str:
+def _format_hits(docs, metas, max_chars: int = 700) -> str:
     if not docs:
         return "NO_RELEVANT_PASSAGES"
     blocks = []
     for doc, meta in zip(docs, metas):
         raw_src = (meta or {}).get("source", "")
         label = CLEAN_SOURCE_LABELS.get(raw_src, "Psychology notes")
+        section = " > ".join(
+            value for value in ((meta or {}).get("h1", ""), (meta or {}).get("h2", "")) if value
+        )
         cleaned_text = " ".join(doc.split())
-        blocks.append(f"[{label}] {cleaned_text[:700]}")
+        heading = f" — {section}" if section else ""
+        blocks.append(f"[{label}{heading}] {cleaned_text[:max_chars]}")
     return "\n---\n".join(blocks)
 
 @tool
 def consult_psychology_book(query: str, source: str = "") -> str:
-    """Search indexed psychology passages for concepts, patterns, and MI reflections.
-    Use at most once or twice per turn. Optional source: 'mind_over_mood_clean',
-    'dbt_clean', 'thinking_fast_and_slow_clean', or 'motivational_interviewing_clean'.
+    """Search indexed psychology books for concepts, history, research, and reflection.
+    Use a focused query. For psychology history, set source='psychology_2e_clean'.
+    Other optional sources: 'mind_over_mood_clean', 'dbt_clean',
+    'thinking_fast_and_slow_clean', or 'motivational_interviewing_clean'.
     """
     valid = {
         "mind_over_mood_clean",
         "dbt_clean",
         "thinking_fast_and_slow_clean",
         "motivational_interviewing_clean",
+        "psychology_2e_clean",
     }
     where = {"source": source} if source in CLEAN_SOURCE_LABELS else None
     res = collection.query(query_texts=[query], n_results=4, where=where)
@@ -175,49 +189,26 @@ def consult_psychology_book(query: str, source: str = "") -> str:
     metas = (res.get("metadatas") or [[]])[0]
     return _format_hits(docs, metas)
 
-    blocks = []
-    for i, (meta, doc) in enumerate(zip(res["metadatas"][0], res["documents"][0]), start=1):
-        sec = " > ".join(x for x in [meta.get("h1", ""), meta.get("h2", "")] if x)
-        blocks.append(f"[{i}] ({meta.get('source')} | {sec})\n{doc}")
-    return "\n\n---\n\n".join(blocks)
-
 @tool
 def find_concrete_exercise(situation: str) -> str:
-    """Retrieve a short, actionable exercise, mindfulness step, or reflection prompt
-    for a specific stuck moment or habit."""
+    """Retrieve an applied CBT or DBT exercise, including its usable steps."""
     res = collection.query(
-        query_texts=[f"practical exercise step reflection prompt: {situation}"],
-        n_results=3,
+        query_texts=[
+            f"Applied CBT or DBT exercise with instructions and steps for: {situation}. "
+            "For procrastination or difficulty starting study/work, prioritize behavioral activation, activity scheduling, "
+            "breaking a task into a small first action, and planning when and where to do it. Return worksheet prompts or steps, not only theory."
+        ],
+        n_results=4,
+        where={"category": "therapy_tools"},
     )
 
     docs = (res.get("documents") or [[]])[0]
     metas = (res.get("metadatas") or [[]])[0]
-    return _format_hits(docs, metas)
+    return _format_hits(docs, metas, max_chars=1400)
 
-# @tool
-# def consult_psychology_book(query: str, source: str = "") -> str:
-#     """Search the four indexed psychology books in Chroma (psychology_books_v3).
-#     Call this at most once or twice per user turn , then immediately write your response, with a focused query.
-#     Optional `source`: 'mind_over_mood_clean', 'dbt_clean',
-#     'thinking_fast_and_slow_clean', or 'motivational_interviewing_clean'.
-#     """
-#     valid = {
-#         "mind_over_mood_clean",
-#         "dbt_clean",
-#         "thinking_fast_and_slow_clean",
-#         "motivational_interviewing_clean",
-#     }
-#     where = {"source": source} if source in valid else None
-#     res = collection.query(query_texts=[query], n_results=3, where=where)
-
-#     blocks = []
-#     for i, (meta, doc) in enumerate(zip(res["metadatas"][0], res["documents"][0]), start=1):
-#         sec = " > ".join(x for x in [meta.get("h1", ""), meta.get("h2", "")] if x)
-#         blocks.append(f"[{i}] ({meta.get('source')} | {sec})\n{doc}")
-#     return "\n\n---\n\n".join(blocks)
 
 llm = ChatOpenAI(
-    model="anthropic/claude-sonnet-5.5",  # Paste the exact slug you copied in Step 1
+    model="anthropic/claude-haiku-5.5",  # Paste the exact slug you copied in Step 1
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
     max_tokens=MAX_OUTPUT_TOKENS,
@@ -326,7 +317,7 @@ def trim_history(state, config):
 
 agent = create_react_agent(
     llm,
-    tools=[consult_psychology_book],
+    tools=[consult_psychology_book, find_concrete_exercise],
     prompt=SYSTEM_PROMPT,
     pre_model_hook=trim_history,
     checkpointer=checkpointer
@@ -335,6 +326,15 @@ agent = create_react_agent(
 
 def run_turn(message: str, thread_id: str) -> str:
     config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 12}
+    previous_message_ids = set()
+    try:
+        snapshot = agent.get_state(config)
+        previous_message_ids = {
+            item.id for item in snapshot.values.get("messages", [])
+            if getattr(item, "id", None)
+        }
+    except Exception:
+        pass
     try:
         result = agent.invoke({"messages": [("user", message)]}, config=config)
     except Exception as exc:
@@ -347,13 +347,29 @@ def run_turn(message: str, thread_id: str) -> str:
             response_metadata = getattr(msg, "response_metadata", {}) or {}
             finish_reason = response_metadata.get("finish_reason")
             if finish_reason in {"length", "max_tokens"}:
-                raise TokenLimitError("This reply reached its response limit. You can ask me to continue in another message.")
+                failed_turn_messages = [
+                    RemoveMessage(id=item.id)
+                    for item in result["messages"]
+                    if getattr(item, "id", None) and item.id not in previous_message_ids
+                ]
+                if failed_turn_messages:
+                    try:
+                        agent.update_state(config, {"messages": failed_turn_messages})
+                    except Exception:
+                        pass
+                raise ResponseLimitError(
+                    "The reply was cut short by the model. Please try again, or start a fresh conversation if this keeps happening."
+                )
             _update_summary(thread_id, result["messages"])
             return _message_text(msg).strip()
     return (result["messages"][-1].content or "").strip()
 
 
 class TokenLimitError(Exception):
+    pass
+
+
+class ResponseLimitError(Exception):
     pass
 
 
@@ -368,3 +384,9 @@ def delete_thread_data(thread_id: str) -> None:
             "DELETE FROM perspective_context_summaries WHERE thread_id = ?",
             (thread_id,),
         )
+
+
+
+# git add .
+# git commit -m "Describe your change"
+# git push
