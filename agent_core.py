@@ -1,7 +1,6 @@
 import os
 from dotenv import load_dotenv, find_dotenv
 import chromadb
-from chromadb.utils import embedding_functions
 from langchain_core.messages.utils import trim_messages
 from langchain_core.tools import tool
 from langgraph.prebuilt import create_react_agent
@@ -13,6 +12,7 @@ from contextlib import contextmanager
 from langchain_core.messages import RemoveMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
+from fastembed_embeddings import embed_query
 
 load_dotenv(find_dotenv(), override=False)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -24,13 +24,8 @@ if not CHROMA_PATH:
     raise RuntimeError("Missing CHROMA_PATH in the environment.")
 COLLECTION_NAME = "psychology_books_v4"
 
-ef = embedding_functions.SentenceTransformerEmbeddingFunction(
-    model_name="BAAI/bge-small-en-v1.5",
-    device="cuda" if os.getenv("USE_CUDA", "0") == "1" else "cpu",
-    normalize_embeddings=True,
-)
 client = chromadb.PersistentClient(path=CHROMA_PATH)
-collection = client.get_collection(name=COLLECTION_NAME, embedding_function=ef)
+collection = client.get_collection(name=COLLECTION_NAME)
 
 # This database file stays on disk when the app or computer restarts.
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -184,7 +179,7 @@ def consult_psychology_book(query: str, source: str = "") -> str:
         "psychology_2e_clean",
     }
     where = {"source": source} if source in CLEAN_SOURCE_LABELS else None
-    res = collection.query(query_texts=[query], n_results=4, where=where)
+    res = collection.query(query_embeddings=[embed_query(query)], n_results=4, where=where)
     docs = (res.get("documents") or [[]])[0]
     metas = (res.get("metadatas") or [[]])[0]
     return _format_hits(docs, metas)
@@ -193,11 +188,11 @@ def consult_psychology_book(query: str, source: str = "") -> str:
 def find_concrete_exercise(situation: str) -> str:
     """Retrieve an applied CBT or DBT exercise, including its usable steps."""
     res = collection.query(
-        query_texts=[
+        query_embeddings=[embed_query(
             f"Applied CBT or DBT exercise with instructions and steps for: {situation}. "
             "For procrastination or difficulty starting study/work, prioritize behavioral activation, activity scheduling, "
             "breaking a task into a small first action, and planning when and where to do it. Return worksheet prompts or steps, not only theory."
-        ],
+        )],
         n_results=4,
         where={"category": "therapy_tools"},
     )
