@@ -141,7 +141,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Psychology Reflection Companion",
+    title="Micro Psychology",
     lifespan=lifespan,
     docs_url=None if IS_PRODUCTION else "/docs",
     redoc_url=None if IS_PRODUCTION else "/redoc",
