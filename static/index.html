@@ -547,6 +547,28 @@
             text-align: right;
         }
 
+        .bot .bubble {
+            white-space: normal;
+        }
+
+        .bot .bubble p {
+            margin: 0 0 .7em;
+        }
+
+        .bot .bubble p:last-child {
+            margin-bottom: 0;
+        }
+
+        .bot .bubble ul,
+        .bot .bubble ol {
+            margin: .25em 0 .8em;
+            padding-inline-start: 1.4em;
+        }
+
+        .bot .bubble li {
+            margin: .2em 0;
+        }
+
         .user .bubble {
             background: var(--user);
             border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
@@ -1348,6 +1370,66 @@
             saveHistory();
         }
 
+        function appendInlineMarkdown(parent, text) {
+            const pattern = /(\*\*[^*]+\*\*|\*[^*]+\*)/g;
+            let cursor = 0;
+            for (const match of text.matchAll(pattern)) {
+                const index = match.index ?? 0;
+                if (index > cursor) parent.append(document.createTextNode(text.slice(cursor, index)));
+                const token = match[0];
+                const strong = token.startsWith('**');
+                const node = document.createElement(strong ? 'strong' : 'em');
+                node.textContent = token.slice(strong ? 2 : 1, strong ? -2 : -1);
+                parent.append(node);
+                cursor = index + token.length;
+            }
+            if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+        }
+
+        function renderAssistantMessage(bubble, text) {
+            bubble.replaceChildren();
+            let paragraph = [];
+            let list = null;
+            let listType = '';
+
+            const flushParagraph = () => {
+                if (!paragraph.length) return;
+                const node = document.createElement('p');
+                appendInlineMarkdown(node, paragraph.join(' '));
+                bubble.append(node);
+                paragraph = [];
+            };
+            const closeList = () => {
+                list = null;
+                listType = '';
+            };
+
+            for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+                const item = line.match(/^\s*(?:[-*]\s+|\d+[.)]\s+)(.+)$/);
+                if (item) {
+                    flushParagraph();
+                    const ordered = /^\s*\d+[.)]\s+/.test(line);
+                    const nextType = ordered ? 'ol' : 'ul';
+                    if (!list || listType !== nextType) {
+                        closeList();
+                        list = document.createElement(nextType);
+                        listType = nextType;
+                        bubble.append(list);
+                    }
+                    const li = document.createElement('li');
+                    appendInlineMarkdown(li, item[1]);
+                    list.append(li);
+                } else if (!line.trim()) {
+                    flushParagraph();
+                    closeList();
+                } else {
+                    closeList();
+                    paragraph.push(line.trim());
+                }
+            }
+            flushParagraph();
+        }
+
         function addMessage(text, role, persist = true) {
             const turn = document.createElement('div');
             turn.className = `turn ${role}`;
@@ -1360,7 +1442,8 @@
 
             const bubble = document.createElement('div');
             bubble.className = 'bubble';
-            bubble.textContent = text;
+            if (role === 'bot') renderAssistantMessage(bubble, text);
+            else bubble.textContent = text;
             const containsArabic = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text);
             bubble.dir = containsArabic ? 'rtl' : 'auto';
 
@@ -1531,7 +1614,7 @@
                         timezone: data.timezone
                     };
                 }
-                loading.querySelector('.bubble').textContent = data.reply;
+                renderAssistantMessage(loading.querySelector('.bubble'), data.reply);
                 loading.querySelector('.bubble').classList.remove('thinking');
 
                 transcript.push({ text: data.reply, role: 'bot' });

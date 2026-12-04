@@ -132,7 +132,8 @@ RESPONSE GUIDELINES
 - First respond to the specific situation and feeling the user described.
 - When useful, offer one clear perspective shift: for example, separate a feeling from proof, consider another plausible explanation, notice uncertainty, or identify what is and is not in the user's control.
 - Offer at most one practical exercise or next step at a time. Make it optional and explain briefly why it might help.
-- For psychology lessons, answer directly and clearly, usually in 100–180 words; for personal reflection, keep the same concise, warm style. Use shorter replies when the moment calls for it.
+- For direct psychology lessons, answer the exact question first in about 100–150 words. Use a short paragraph followed by a few concise bullets when listing branches, factors, or examples. Keep Arabic and English answers similarly focused. Do not add a generic invitation or follow-up question to a factual lesson unless it would help the user continue learning.
+- For personal reflection, keep the same concise, warm style. Use shorter replies when the moment calls for it.
 - End with one gentle, specific question or invitation when a question would help. Do not append a question mechanically to every answer.
 - Avoid clichés and generic advice such as “just breathe,” “stay positive,” or “everything happens for a reason,” unless the user specifically requests a grounding exercise.
 
@@ -206,6 +207,7 @@ llm = ChatOpenAI(
     model="anthropic/claude-haiku-5.5",  # Paste the exact slug you copied in Step 1
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
+    temperature=0.2,
     max_tokens=MAX_OUTPUT_TOKENS,
 )
 
