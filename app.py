@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta
+from pathlib import Path
 from threading import Lock
 from zoneinfo import ZoneInfo
 
@@ -30,9 +31,11 @@ from agent_core import (
     estimate_tokens,
     run_turn,
 )
+from db import connect
 
-# Serialize agent runs on the 512 MB Render instance to avoid concurrent model loads.
-CHAT_EXECUTION_LOCK = Lock()
+logger = logging.getLogger("uvicorn.error")
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
 
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV in {"prod", "production"}
@@ -43,28 +46,44 @@ if IS_PRODUCTION and not COOKIE_SECURE:
 
 SESSION_COOKIE = "__Host-perspective_session" if COOKIE_SECURE else "perspective_session"
 SESSION_SECONDS = 7 * 24 * 60 * 60
-LEGACY_PASSWORD_ITERATIONS = 390_000
 password_hasher = PasswordHasher(time_cost=2, memory_cost=19 * 1024, parallelism=1)
 DAILY_TOKEN_LIMIT = max(1, int(os.getenv("DAILY_TOKEN_LIMIT", "10000")))
 APP_TIMEZONE_NAME = os.getenv("APP_TIMEZONE", "Asia/Amman").strip()
 APP_TIMEZONE = ZoneInfo(APP_TIMEZONE_NAME)
 
+# Behind a load balancer, requests also carry these hosts; the health check uses 127.0.0.1.
+LOCAL_HOSTS = ["localhost", "127.0.0.1"]
 allowed_hosts_value = os.getenv("ALLOWED_HOSTS", "").strip()
 if IS_PRODUCTION and not allowed_hosts_value:
     raise RuntimeError("Set ALLOWED_HOSTS to the public host names before production startup.")
-ALLOWED_HOSTS = (
-    [host.strip() for host in allowed_hosts_value.split(",") if host.strip()]
-    if allowed_hosts_value
-    else ["localhost", "127.0.0.1", "testserver"]
-)
+if allowed_hosts_value:
+    configured_hosts = [host.strip() for host in allowed_hosts_value.split(",") if host.strip()]
+    ALLOWED_HOSTS = list(dict.fromkeys(configured_hosts + LOCAL_HOSTS))
+else:
+    ALLOWED_HOSTS = ["localhost", "127.0.0.1", "testserver"]
+
+# One reply per conversation at a time. Different conversations never wait on each other.
+_thread_locks: dict[str, Lock] = {}
+_thread_locks_guard = Lock()
+
+
+def acquire_thread_lock(thread_id: str) -> Lock:
+    with _thread_locks_guard:
+        lock = _thread_locks.setdefault(thread_id, Lock())
+    if not lock.acquire(timeout=3):
+        raise HTTPException(
+            status_code=409,
+            detail="This conversation is still writing a reply. Please wait a few seconds and try again.",
+            headers={"Retry-After": "5"},
+        )
+    return lock
 
 
 @contextmanager
 def database():
-    connection = sqlite3.connect(str(CHECKPOINT_DB), timeout=20)
+    """Yield a connection that commits on success and rolls back on error."""
+    connection = connect(CHECKPOINT_DB)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 20000")
     try:
         yield connection
         connection.commit()
@@ -162,8 +181,9 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    # Scripts and styles come only from this origin, so no inline code is needed.
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
         "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; "
         "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     )
@@ -173,7 +193,9 @@ async def add_security_headers(request: Request, call_next):
     if IS_PRODUCTION:
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     return response
-app.mount("/static", StaticFiles(directory="static"), name="static")
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 class Credentials(BaseModel):
@@ -297,6 +319,16 @@ def reserve_daily_input_tokens(user_id: int, input_tokens: int) -> str:
     return usage_date
 
 
+def refund_daily_input_tokens(user_id: int, usage_date: str, input_tokens: int) -> None:
+    """Give back the reserved input tokens when a reply fails, so users aren't charged for errors."""
+    with database() as connection:
+        connection.execute(
+            """UPDATE app_daily_token_usage SET tokens_used = MAX(0, tokens_used - ?)
+               WHERE user_id = ? AND usage_date = ?""",
+            (input_tokens, user_id, usage_date),
+        )
+
+
 def add_daily_output_tokens(connection, user_id: int, usage_date: str, output_tokens: int) -> None:
     connection.execute(
         "UPDATE app_daily_token_usage SET tokens_used = MIN(?, tokens_used + ?) WHERE user_id = ? AND usage_date = ?",
@@ -305,6 +337,7 @@ def add_daily_output_tokens(connection, user_id: int, usage_date: str, output_to
 
 
 def rate_limit_client_key(request: Request, action: str) -> str:
+    # Uvicorn runs with --proxy-headers, so this is the real client IP behind the host's proxy.
     host = request.client.host if request.client else "unknown"
     host_hash = hashlib.sha256(host.encode("utf-8")).hexdigest()
     return f"{action}:ip:{host_hash}"
@@ -339,18 +372,27 @@ def current_user(request: Request) -> dict:
             (token_hash, int(time.time())),
         ).fetchone()
         if row is None:
+            # Delete inside the transaction, then raise outside it, so the delete is committed.
             connection.execute("DELETE FROM app_sessions WHERE token_hash = ?", (token_hash,))
-            raise HTTPException(status_code=401, detail="Please sign in again.")
-        return {"id": row["id"], "email": row["email"]}
+    if row is None:
+        raise HTTPException(status_code=401, detail="Please sign in again.")
+    return {"id": row["id"], "email": row["email"]}
 
 
 @app.get("/")
 def serve_ui():
-    return FileResponse("static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/health")
 def health():
+    # Touch the database too, so a broken or unmounted data volume shows as unhealthy.
+    try:
+        with database() as connection:
+            connection.execute("SELECT 1").fetchone()
+    except sqlite3.Error as exc:
+        logger.exception("Health check could not reach the database.")
+        raise HTTPException(status_code=503, detail="Database unavailable.") from exc
     return {"status": "ok"}
 
 
@@ -401,7 +443,7 @@ def login(credentials: Credentials, request: Request, response: Response):
             raise HTTPException(status_code=401, detail="Email or password is incorrect.")
         needs_upgrade = password_hasher.check_needs_rehash(user["password_hash"])
     elif scheme == "pbkdf2_sha256":
-        iterations = user["password_iterations"] or LEGACY_PASSWORD_ITERATIONS
+        iterations = user["password_iterations"] or 390_000
         salt = bytes.fromhex(user["password_salt"])
         actual = password_digest(credentials.password, salt, iterations)
         if not hmac.compare_digest(actual, user["password_hash"]):
@@ -490,6 +532,19 @@ def delete_conversation(thread_id: str, user: dict = Depends(current_user)):
     return {"ok": True}
 
 
+def chat_error_to_http(exc: Exception) -> HTTPException:
+    """Turn an agent failure into a clear HTTP error. Call from inside an except block."""
+    if isinstance(exc, TokenLimitError):
+        return HTTPException(status_code=413, detail=str(exc))
+    if isinstance(exc, ResponseLimitError):
+        return HTTPException(status_code=502, detail=str(exc))
+    logger.exception("Chat generation failed")
+    message = str(exc).casefold()
+    if "timeout" in message or "timed out" in message:
+        return HTTPException(status_code=504, detail="The reply took too long. Please try again.")
+    return HTTPException(status_code=502, detail="The reply could not be completed. Please try again.")
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest, user: dict = Depends(current_user)):
     enforce_rate_limit(f"chat:user:{user['id']}", 20, 60)
@@ -497,7 +552,8 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
     text = req.message.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
-    if estimate_tokens(text) >= MAX_USER_MESSAGE_TOKENS:
+    input_tokens = estimate_tokens(text)
+    if input_tokens >= MAX_USER_MESSAGE_TOKENS:
         raise HTTPException(
             status_code=413,
             detail=f"You have reached the {MAX_USER_MESSAGE_TOKENS:,}-token message limit. Please shorten your message and try again.",
@@ -511,31 +567,21 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
         ).fetchone()
     if owned is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    usage_date = reserve_daily_input_tokens(user["id"], estimate_tokens(text))
-    chat_logger = logging.getLogger("uvicorn.error")
-    chat_logger.info("Starting chat generation for user_id=%s", user["id"])
-    if not CHAT_EXECUTION_LOCK.acquire(timeout=3):
-        raise HTTPException(
-            status_code=503,
-            detail="A previous reply is still finishing. Please wait a few seconds and try again.",
-            headers={"Retry-After": "5"},
-        )
+
+    usage_date = reserve_daily_input_tokens(user["id"], input_tokens)
+    try:
+        thread_lock = acquire_thread_lock(req.thread_id)
+    except HTTPException:
+        refund_daily_input_tokens(user["id"], usage_date, input_tokens)
+        raise
     try:
         reply = run_turn(text, thread_id=req.thread_id)
-    except ResponseLimitError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    except TokenLimitError as exc:
-        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
-        chat_logger.exception("Chat generation failed")
-        if "timeout" in str(exc).casefold() or "timed out" in str(exc).casefold():
-            raise HTTPException(
-                status_code=504,
-                detail="The reply took too long. Please try again.",
-            ) from exc
-        raise HTTPException(status_code=502, detail="The reply could not be completed. Please try again.") from exc
+        refund_daily_input_tokens(user["id"], usage_date, input_tokens)
+        raise chat_error_to_http(exc) from exc
     finally:
-        CHAT_EXECUTION_LOCK.release()
+        thread_lock.release()
+
     now = int(time.time())
     title = owned["title"]
     if title == "New reflection":

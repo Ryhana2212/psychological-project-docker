@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    image: micro-psychology:latest
+    ports:
+      - "${HOST_PORT:-7860}:7860"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # These are set explicitly so a local .env (for development) cannot override them.
+      APP_ENV: ${APP_ENV:-production}
+      CHROMA_PATH: /app/chroma_psych_db
+      DATA_DIR: /app/data
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?Set OPENROUTER_API_KEY in your .env file or shell}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
+      COOKIE_SECURE: ${COOKIE_SECURE:-1}
+    volumes:
+      # SQLite database directory (accounts, sessions, chats, checkpoints).
+      # Named volumes persist across "docker compose down" and container restarts.
+      - app_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  app_data:

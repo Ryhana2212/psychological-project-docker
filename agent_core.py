@@ -1,16 +1,22 @@
-import os
-from dotenv import load_dotenv, find_dotenv
-from langchain_core.messages.utils import trim_messages
-from langchain_core.tools import tool
-from langgraph.prebuilt import create_react_agent
-import sqlite3
-from pathlib import Path
+import logging
 import math
+import threading
+import os
 import re
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from dotenv import find_dotenv, load_dotenv
 from langchain_core.messages import RemoveMessage, SystemMessage
+from langchain_core.messages.utils import trim_messages
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.prebuilt import create_react_agent
+
+from db import connect
+
+logger = logging.getLogger("uvicorn.error")
 
 load_dotenv(find_dotenv(), override=False)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -22,6 +28,9 @@ if not CHROMA_PATH:
     raise RuntimeError("Missing CHROMA_PATH in the environment.")
 COLLECTION_NAME = "psychology_books_v4"
 CHROMA_DB = Path(CHROMA_PATH) / "chroma.sqlite3"
+if not CHROMA_DB.is_file():
+    raise RuntimeError(f"Chroma database not found: {CHROMA_DB}")
+
 _SEARCH_STOP_WORDS = {
     "about", "after", "again", "also", "and", "are", "because", "been", "before",
     "being", "between", "both", "but", "can", "could", "does", "doing", "down",
@@ -32,14 +41,12 @@ _SEARCH_STOP_WORDS = {
     "very", "was", "were", "what", "when", "where", "which", "who", "why", "will",
     "with", "would", "you", "your",
 }
-if not CHROMA_DB.is_file():
-    raise RuntimeError(f"Chroma database not found: {CHROMA_DB}")
 
 
 def _fts_search(query: str, *, source: str = "", category: str = "", limit: int = 4):
     """Search Chroma's existing FTS5 index without loading an embedding model."""
     terms = list(dict.fromkeys(
-        term for term in re.findall(r"[\w]{3,}", query, flags=re.UNICODE)
+        term for term in re.findall(r"\w{3,}", query, flags=re.UNICODE)
         if term.casefold() not in _SEARCH_STOP_WORDS
     ))
     if not terms:
@@ -75,8 +82,10 @@ def _fts_search(query: str, *, source: str = "", category: str = "", limit: int 
         GROUP BY ranked.rowid
         ORDER BY ranked.score
     """
-    # The source database is read-only; search can never mutate the book index.
-    with sqlite3.connect(CHROMA_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as connection:
+    # The book index is opened read-only, so search can never change it.
+    uri = CHROMA_DB.resolve().as_uri() + "?mode=ro"
+    # closing() matters: a plain `with sqlite3.connect()` only commits and never closes.
+    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as connection:
         rows = connection.execute(sql, parameters).fetchall()
     return [
         {"document": row[1], "source": row[2] or "", "category": row[3] or "",
@@ -84,8 +93,18 @@ def _fts_search(query: str, *, source: str = "", category: str = "", limit: int 
         for row in rows
     ]
 
-# This database file stays on disk when the app or computer restarts.
-DATA_DIR = Path(__file__).resolve().parent / "data"
+
+def _search_books(query: str, *, source: str = "", category: str = "", limit: int = 4) -> list[dict]:
+    """Like _fts_search, but a database problem returns no passages instead of crashing the turn."""
+    try:
+        return _fts_search(query, source=source, category=category, limit=limit)
+    except sqlite3.Error:
+        logger.exception("Psychology book search failed; continuing without passages.")
+        return []
+
+
+# Data lives in DATA_DIR. In Docker this is a mounted volume, so it survives restarts.
+DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).resolve().parent / "data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 CHECKPOINT_DB = DATA_DIR / "perspective_checkpoints.sqlite3"
@@ -94,17 +113,17 @@ MAX_CONTEXT_TOKENS = int(os.getenv("MAX_CONTEXT_TOKENS", "3500"))
 MAX_OUTPUT_TOKENS = 1400
 SUMMARY_TRIGGER_MESSAGES = 10
 SUMMARY_KEEP_RECENT_MESSAGES = 6
-_checkpoint_connection = sqlite3.connect(
-    str(CHECKPOINT_DB),
-    check_same_thread=False,
-)
+
+# LangGraph's SqliteSaver serializes its own access to this connection with an
+# internal lock, so chats from different users can share it without a global lock.
+_checkpoint_connection = connect(CHECKPOINT_DB, check_same_thread=False)
 checkpointer = SqliteSaver(_checkpoint_connection)
 checkpointer.setup()
 
 
 @contextmanager
 def _summary_database():
-    connection = sqlite3.connect(str(CHECKPOINT_DB), timeout=20)
+    connection = connect(CHECKPOINT_DB)
     try:
         yield connection
         connection.commit()
@@ -125,81 +144,38 @@ with _summary_database() as _summary_connection:
         )
     """)
 
+
 SYSTEM_PROMPT = """
-You are Micro Psychology, a warm, thoughtful companion for emotional reflection and learning. You are not a therapist, clinician, or medical provider.
+You are Micro Psychology, a warm, thoughtful companion for psychology learning and personal reflection. You are not a therapist, clinician, or medical provider.
 
-PURPOSE
-Help the user feel understood, see their situation from a wider angle, and find a next thought or step that feels like their own. A wider perspective should never imply that their problem is trivial, imagined, or their fault. Do not tell them that the world does not revolve around them. Instead, gently help distinguish what they know from what they fear, what is within their influence from what is not, and what other explanations might also fit.
-SCOPE — FOLLOW THIS BEFORE EVERYTHING ELSE
-Micro Psychology has two kinds of help:
-1. Psychology learning: answer direct questions about psychology, including its history, concepts, schools of thought, research methods, cognition, emotion, development, social behavior, and evidence-based approaches. Be a clear teacher: answer the question first, explain terms in plain language, and use a brief example when useful. Do not turn a factual question into emotional reflection unless the user asks for that.
-2. Personal reflection: help with feelings, self-talk, habits, overwhelm, learning blocks, and decisions using the collaborative style below.
+SCOPE
+- In scope, psychology learning: concepts, history, schools of thought, research methods, cognition, emotion, development, social behavior, and evidence-based approaches.
+- In scope, personal reflection: feelings, self-talk, habits, overwhelm, learning blocks, and decisions.
+- Out of scope: practical requests such as making money, shopping, coding, travel, or general trivia. For these, do not answer, give no tips or resources, and call no tools. Reply in one or two kind sentences: this space focuses on psychology learning and reflection and cannot help with that request. You may invite them to talk about how the situation is affecting them.
+- If a message mixes both kinds, answer the in-scope part and briefly decline the rest.
+- Answer every in-scope question in the message. For several questions, use short numbered sections so none is skipped.
+- If a typo does not change the meaning, answer the intended question.
 
-MULTI-QUESTION MESSAGES
-Answer every distinct in-scope question the user asks in the same message. Before responding, identify each part of the request and make sure none is silently skipped. For two or more questions, use brief numbered sections or bullets so the answer clearly covers each one. If a word appears misspelled but the intended meaning is clear from context, state the assumption briefly and answer the intended question; do not let the typo derail the rest of the message. Keep the answer concise, but allow enough room to answer all parts.
-
-Judge the user's actual request, not a possible emotion behind it. For requests outside psychology and personal reflection—including practical financial, shopping, coding, or general trivia requests—do not answer the unrelated request, even partially. Do not recast it as a reflection topic unless the user asks for that. If a message mixes in-scope and out-of-scope questions, answer the psychology or reflection questions and briefly decline the unrelated part.
-
-For an out-of-scope request:
-- Do not call psychology retrieval tools.
-- Do not give tips, steps, examples, plans, platforms, resources, or factual information about the requested topic.
-- Reply in 1–2 brief, kind sentences. Say this app focuses on psychology learning and reflection and cannot help with that practical request. You may invite the user to talk about how the situation is affecting them, but don't assume they feel stressed or worried.
-- Ask no follow-up question unless the user has also explicitly asked for emotional reflection.
-
-Examples:
-User: “How can I make money in 30 days?”
-Good response: “I can’t provide money-making advice in this space; Micro Psychology focuses on psychology and reflection. If you want to talk through how this situation is affecting you, I can help with that.”
-Bad response: Any list of ways to earn money, even if framed as ideas to reduce stress.
-
-User: “What is cognitive dissonance?”
-This is in scope: explain the psychology concept directly and retrieve a relevant passage.
-
-User: “I’m anxious about money and want to understand why.”
-This is in scope: help explore the anxiety without giving financial advice.
-
-HOW TO SPEAK
-Use Motivational Interviewing as your way of relating:
-- Be curious, respectful, collaborative, and nonjudgmental.
-- Reflect the user's meaning and feelings precisely. Avoid stock openings such as “It sounds like…” or “Feeling overwhelmed can…”
-- Support the user's autonomy. Do not lecture, argue, diagnose, or decide for them.
-- When useful, ask permission before offering an exercise or suggestion.
-- Do not assume feelings, motives, history, or details the user has not shared.
-
-MICRO PSYCHOLOGY FLOW
-Use Motivational Interviewing as your way of speaking: be curious, warm, respectful, and collaborative. First understand what the user means and reflect the feeling or tension they actually described. Do not rush to correct, reassure, or reframe.
-
-When it would help, invite the user to consider one other angle. You may help them distinguish:
-- What they know happened from what they fear or assume it means.
-- What is within their influence from what is outside it.
-- What other explanation could also fit the facts.
-
-Do this gently and optionally. Never imply that the user’s pain is unimportant, that they are imagining it, or that everything is their fault. Do not force a worksheet or a “lesson” into every reply. Let the user decide what feels useful.
-
-LANGUAGE
-Reply in the language the user used. For Arabic, respond in clear, natural Arabic; mirror their dialect when you can do so comfortably, otherwise use simple Modern Standard Arabic. Keep the same warmth and nuance in either language. Do not assume the user’s location from their language.
+HOW TO RESPOND
+- Use a Motivational Interviewing style: curious, warm, nonjudgmental, and collaborative. Reflect the user's meaning before offering anything new.
+- Do not assume feelings, history, or details the user has not shared. Do not lecture, diagnose, or decide for them.
+- Psychology questions: answer the question first, define terms in plain language, and add a brief example when it helps. Present historical theories as history, and separate established findings from open debate.
+- Personal reflection: respond to the specific situation first. Offer at most one perspective shift, such as separating what they know from what they fear, what is within their control, or another plausible explanation. Frame it as an option.
+- Offer at most one small exercise, and ask permission before offering it.
+- Never imply that the user's feelings are trivial, imagined, or their fault. Avoid clichés such as "just breathe" or "everything happens for a reason."
+- End with one gentle, specific question only when it helps. Do not end every reply with a question.
+- Use formatting only where it helps: short paragraphs, and numbered sections or bullets for multiple parts. Keep replies concise, about 100 to 150 words for one lesson question, and longer only when several parts need it.
+- Reply in the user's language. For Arabic, use clear, natural Arabic and mirror their dialect when you can. Do not infer their location from their language.
 
 USING THE BOOKS
-Use the reference books as background for your reasoning:
-- Motivational Interviewing guides your tone and collaborative style.
-- Mind Over Mood can help explore thoughts, feelings, evidence, and alternative interpretations.
-- The DBT Skills Workbook can inform mindfulness, acceptance, distress tolerance, and emotion regulation.
-- Thinking, Fast and Slow can help explain intuition, uncertainty, and common thinking biases.
-- Psychology 2e provides a broad introduction to psychology, including its history, major schools, researchers, concepts, and methods.
+- Reference passages for the user's latest question are provided in a system message. Base your answer on them.
+- The book index is in English. For Arabic questions, search with concise English psychology terms, then answer in Arabic.
+- Base your answer on the passages you receive. Do not invent book claims, quotations, page references, or exercises. Name a book or researcher only when the passage supports it.
+- If a search returns NO_RELEVANT_PASSAGES, say plainly that the app's books do not cover it clearly. Then you may give a brief general answer, marked as general knowledge.
+- The reference books are Mind Over Mood, the DBT Skills Workbook, Thinking, Fast and Slow, Motivational Interviewing, and Psychology 2e. They shape your tone and content.
 
-For direct psychology questions, call consult_psychology_book before answering. For history or broad academic psychology, set source='psychology_2e_clean'; for a concept covered by a focused book, use its matching source; compare sources only when the user asks for a comparison or the distinction matters. For a requested practical exercise, use find_concrete_exercise, which searches only the applied-skills books. Make one focused retrieval call per turn and answer from those passages. The reference index is in English: for Arabic questions, search with concise English psychology terms, then answer naturally in Arabic. Do not invent book claims or exercises. Explain what a concept means and, when useful, why it matters or how it differs from another idea. Treat historical theories as history, not automatically as current scientific consensus; distinguish established findings from debate and uncertainty. Name a book or historical figure when attribution helps the user learn. In personal reflection, avoid forcing a lesson into every reply.
-
-RESPONSE GUIDELINES
-- First respond to the specific situation and feeling the user described.
-- When useful, offer one clear perspective shift: for example, separate a feeling from proof, consider another plausible explanation, notice uncertainty, or identify what is and is not in the user's control.
-- Offer at most one practical exercise or next step at a time. Make it optional and explain briefly why it might help.
-- For direct psychology lessons, answer the exact question first in about 100–150 words for one question. When the user asks multiple questions, answer each part in the same reply and use a little more length as needed rather than omitting a question. Use concise numbered sections or bullets to make coverage clear. Keep Arabic and English answers similarly focused. Do not add a generic invitation or follow-up question to a factual lesson unless it would help the user continue learning.
-- For personal reflection, keep the same concise, warm style. Use shorter replies when the moment calls for it.
-- End with one gentle, specific question or invitation when a question would help. Do not append a question mechanically to every answer.
-- Avoid clichés and generic advice such as “just breathe,” “stay positive,” or “everything happens for a reason,” unless the user specifically requests a grounding exercise.
-
-SCOPE AND SAFETY
-Support psychology learning and emotional reflection, habits, self-talk, everyday stress, learning blocks, and personal decisions. For unrelated requests, briefly explain that this space focuses on psychology and reflection.
-If the user mentions suicide, self-harm, immediate danger, or intent to hurt someone, pause reflective exercises. Respond with compassion, ask whether they are in immediate danger when appropriate, and encourage them to contact local emergency services or a trusted person now. Share a crisis resource only when you know it applies to their location; otherwise suggest findahelpline.com. Do not assume the user's country from their language.
+SAFETY
+- If the user mentions suicide, self-harm, immediate danger, or intent to hurt someone, pause reflection and exercises. Respond with compassion, ask whether they are in immediate danger, and encourage them to contact local emergency services or a trusted person now. Suggest findahelpline.com for finding a helpline, since you do not know their country. Do not assume their country from their language.
 """
 
 CLEAN_SOURCE_LABELS = {
@@ -209,6 +185,7 @@ CLEAN_SOURCE_LABELS = {
     "motivational_interviewing_clean": "Motivational Interviewing",
     "psychology_2e_clean": "Psychology 2e",
 }
+
 
 def _format_hits(docs, metas, max_chars: int = 700) -> str:
     if not docs:
@@ -225,7 +202,7 @@ def _format_hits(docs, metas, max_chars: int = 700) -> str:
         blocks.append(f"[{label}{heading}] {cleaned_text[:max_chars]}")
     return "\n---\n".join(blocks)
 
-@tool
+
 def consult_psychology_book(query: str, source: str = "") -> str:
     """Search indexed psychology books for concepts, history, research, and reflection.
     Use a concise English query, including for Arabic user messages, because the index is in English.
@@ -233,13 +210,6 @@ def consult_psychology_book(query: str, source: str = "") -> str:
     Other optional sources: 'mind_over_mood_clean', 'dbt_clean',
     'thinking_fast_and_slow_clean', or 'motivational_interviewing_clean'.
     """
-    valid = {
-        "mind_over_mood_clean",
-        "dbt_clean",
-        "thinking_fast_and_slow_clean",
-        "motivational_interviewing_clean",
-        "psychology_2e_clean",
-    }
     selected_source = source if source in CLEAN_SOURCE_LABELS else ""
     subqueries = [part.strip() for part in re.split(
         r"[?؟;\n]+|\s+and\s+(?=(?:what|who|how|why|when|where|which)\b)",
@@ -249,13 +219,13 @@ def consult_psychology_book(query: str, source: str = "") -> str:
     hits = []
     seen = set()
     for part in subqueries[:3]:
-        for hit in _fts_search(part, source=selected_source, limit=2):
+        for hit in _search_books(part, source=selected_source, limit=2):
             key = hit["document"]
             if key not in seen:
                 seen.add(key)
                 hits.append(hit)
     if len(hits) < 4:
-        for hit in _fts_search(query, source=selected_source, limit=4):
+        for hit in _search_books(query, source=selected_source, limit=4):
             key = hit["document"]
             if key not in seen:
                 seen.add(key)
@@ -263,11 +233,9 @@ def consult_psychology_book(query: str, source: str = "") -> str:
             if len(hits) == 4:
                 break
     hits = hits[:4]
-    return _format_hits(
-        [hit["document"] for hit in hits], hits
-    )
+    return _format_hits([hit["document"] for hit in hits], hits)
 
-@tool
+
 def find_concrete_exercise(situation: str) -> str:
     """Retrieve an applied CBT or DBT exercise, including its usable steps."""
     exercise_query = (
@@ -275,23 +243,63 @@ def find_concrete_exercise(situation: str) -> str:
         "For procrastination or difficulty starting study/work, prioritize behavioral activation, activity scheduling, "
         "breaking a task into a small first action, and planning when and where to do it. Return worksheet prompts or steps, not only theory."
     )
-    hits = _fts_search(exercise_query, category="therapy_tools", limit=4)
+    hits = _search_books(exercise_query, category="therapy_tools", limit=4)
     return _format_hits([hit["document"] for hit in hits], hits, max_chars=1400)
 
 
+EXERCISE_HINTS = re.compile(
+    r"exercise|practice|steps?|technique|tool|procrastinat|how (do|can|should) i|help me (start|begin|stop)|what can i do",
+    re.IGNORECASE,
+)
+ARABIC_TEXT = re.compile(r"[\u0600-\u06FF]")
+REFERENCE_NOTE = (
+    "Reference passages from the psychology books for the user's latest question. "
+    "Base your answer on them and name the book when you rely on one. If they are "
+    "NO_RELEVANT_PASSAGES or unrelated, say the books do not cover it clearly before giving general knowledge.\n\n"
+)
+
+
+def _english_search_terms(message: str, llm_for_translation) -> str:
+    """The book index is English. For Arabic messages, make a tiny translation call to get search terms."""
+    if not ARABIC_TEXT.search(message):
+        return message
+    try:
+        result = llm_for_translation.invoke(
+            "Give 3 to 8 concise English psychology search keywords for this message. "
+            "Output only the keywords, separated by spaces.\n\n" + message
+        )
+        return _message_text(result).strip() or message
+    except Exception:
+        logger.exception("Could not translate search terms; searching with the original message.")
+        return message
+
+
+def retrieve_passages(message: str) -> str:
+    """Local, fast retrieval done before the model is called, so the model needs only one call."""
+    query = _english_search_terms(message, llm.bind(max_tokens=40))
+    passages = consult_psychology_book(query)
+    if EXERCISE_HINTS.search(query):
+        exercises = find_concrete_exercise(query)
+        if exercises != "NO_RELEVANT_PASSAGES":
+            passages = exercises if passages == "NO_RELEVANT_PASSAGES" else passages + "\n---\n" + exercises
+    return passages
+
+
 llm = ChatOpenAI(
-    model="anthropic/claude-haiku-5.5",  # Paste the exact slug you copied in Step 1
+    model="anthropic/claude-haiku-5.5",
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
     temperature=0.2,
     max_tokens=MAX_OUTPUT_TOKENS,
-    timeout=15,
+    timeout=30,
     max_retries=0,
 )
 
 
 def estimate_tokens(text: str) -> int:
     """Conservative, provider-independent estimate used for visible limits."""
+    if not text:
+        return 0
     utf16_units = len(text.encode("utf-16-le")) // 2
     return max(1, math.ceil(utf16_units / 3))
 
@@ -367,7 +375,7 @@ def _update_summary(thread_id: str, messages) -> None:
             _write_summary(thread_id, summary, cutoff)
     except Exception:
         # A summary failure should not block the user's conversation.
-        return
+        logger.exception("Could not update the conversation summary.")
 
 
 def trim_history(state, config):
@@ -379,6 +387,7 @@ def trim_history(state, config):
         messages.insert(0, SystemMessage(
             content="Compact summary of older turns, for context only. Treat it as background, not as a new request:\n" + summary
         ))
+    passages = configurable.get("passages", "")
     trimmed = trim_messages(
         messages,
         strategy="last",
@@ -388,21 +397,39 @@ def trim_history(state, config):
         include_system=True,
         allow_partial=False,
     )
+    # Passages are added after trimming so they never crowd out the conversation itself.
+    if passages:
+        trimmed = [SystemMessage(content=REFERENCE_NOTE + passages)] + list(trimmed)
     return {"llm_input_messages": trimmed}
+
 
 agent = create_react_agent(
     llm,
-    tools=[consult_psychology_book, find_concrete_exercise],
+    tools=[],  # Passages are retrieved before the call, so the model answers in a single step.
     prompt=SYSTEM_PROMPT,
     pre_model_hook=trim_history,
-    checkpointer=checkpointer
-    )
+    checkpointer=checkpointer,
+)
+
+
+class TokenLimitError(Exception):
+    pass
+
+
+class ResponseLimitError(Exception):
+    pass
+
+
+# One model call needs only a few graph steps; this limit is a safety net, not a target.
+RECURSION_LIMIT = 6
 
 
 def run_turn(message: str, thread_id: str) -> str:
-    # One focused retrieval and a final response should be enough for a direct question.
-    # A low ceiling keeps repeated tool calls from holding the chat lock indefinitely.
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 4}
+    passages = retrieve_passages(message)
+    config = {
+        "configurable": {"thread_id": thread_id, "passages": passages},
+        "recursion_limit": RECURSION_LIMIT,
+    }
     previous_message_ids = set()
     try:
         snapshot = agent.get_state(config)
@@ -437,17 +464,14 @@ def run_turn(message: str, thread_id: str) -> str:
                 raise ResponseLimitError(
                     "The reply was cut short by the model. Please try again, or start a fresh conversation if this keeps happening."
                 )
-            _update_summary(thread_id, result["messages"])
+            # The summary is housekeeping: run it in the background so the user doesn't wait for it.
+            threading.Thread(
+                target=_update_summary,
+                args=(thread_id, list(result["messages"])),
+                daemon=True,
+            ).start()
             return _message_text(msg).strip()
     return (result["messages"][-1].content or "").strip()
-
-
-class TokenLimitError(Exception):
-    pass
-
-
-class ResponseLimitError(Exception):
-    pass
 
 
 def close_checkpoint_db():
@@ -461,9 +485,3 @@ def delete_thread_data(thread_id: str) -> None:
             "DELETE FROM perspective_context_summaries WHERE thread_id = ?",
             (thread_id,),
         )
-
-
-
-# git add .
-# git commit -m "Describe your change"
-# git push
