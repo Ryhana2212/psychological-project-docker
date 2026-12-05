@@ -161,7 +161,7 @@ HOW TO RESPOND
 - Do not assume feelings, history, or details the user has not shared. Do not lecture, diagnose, or decide for them.
 - Psychology questions: answer the question first, define terms in plain language, and add a brief example when it helps. Present historical theories as history, and separate established findings from open debate.
 - Personal reflection: respond to the specific situation first. Offer at most one perspective shift, such as separating what they know from what they fear, what is within their control, or another plausible explanation. Frame it as an option.
-- Offer at most one small exercise, and ask permission before offering it.
+- If the user asks for an exercise or for something to try, give one specific, optional exercise with clear steps. Otherwise, offer at most one exercise and ask permission first.
 - Never imply that the user's feelings are trivial, imagined, or their fault. Avoid clichés such as "just breathe" or "everything happens for a reason."
 - End with one gentle, specific question only when it helps. Do not end every reply with a question.
 - Use formatting only where it helps: short paragraphs, and numbered sections or bullets for multiple parts. Keep replies concise, about 100 to 150 words for one lesson question, and longer only when several parts need it.
@@ -424,8 +424,13 @@ class ResponseLimitError(Exception):
 RECURSION_LIMIT = 6
 
 
+# The passages used for each conversation's latest reply, so tests and logs can check grounding.
+LAST_RETRIEVALS: dict[str, str] = {}
+
+
 def run_turn(message: str, thread_id: str) -> str:
     passages = retrieve_passages(message)
+    LAST_RETRIEVALS[thread_id] = passages
     config = {
         "configurable": {"thread_id": thread_id, "passages": passages},
         "recursion_limit": RECURSION_LIMIT,

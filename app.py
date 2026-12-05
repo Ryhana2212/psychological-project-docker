@@ -70,7 +70,7 @@ _thread_locks_guard = Lock()
 def acquire_thread_lock(thread_id: str) -> Lock:
     with _thread_locks_guard:
         lock = _thread_locks.setdefault(thread_id, Lock())
-    if not lock.acquire(timeout=3):
+    if not lock.acquire(timeout=20):
         raise HTTPException(
             status_code=409,
             detail="This conversation is still writing a reply. Please wait a few seconds and try again.",
