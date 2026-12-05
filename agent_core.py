@@ -285,6 +285,8 @@ llm = ChatOpenAI(
     base_url="https://openrouter.ai/api/v1",
     temperature=0.2,
     max_tokens=MAX_OUTPUT_TOKENS,
+    timeout=30,
+    max_retries=0,
 )
 
 

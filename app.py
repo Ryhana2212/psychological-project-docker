@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -519,7 +520,13 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
     except TokenLimitError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail="The message could not be processed.") from exc
+        logging.getLogger("uvicorn.error").exception("Chat generation failed")
+        if "timeout" in str(exc).casefold() or "timed out" in str(exc).casefold():
+            raise HTTPException(
+                status_code=504,
+                detail="The reply took too long. Please try again.",
+            ) from exc
+        raise HTTPException(status_code=502, detail="The reply could not be completed. Please try again.") from exc
     now = int(time.time())
     title = owned["title"]
     if title == "New reflection":

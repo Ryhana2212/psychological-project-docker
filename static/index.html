@@ -829,6 +829,87 @@
         .logout-btn { background: transparent; border: 1px solid var(--line); border-radius: 99px; padding: 7px 11px; color: var(--muted); font-size: 12px; }
         #accountEmail::before { display: none; }
         html[dir="rtl"] .auth-card { text-align: right; }
+
+        /* Responsive, quieter presentation. */
+        :root {
+            --brain-fill: #2b3032;
+            --brain-fill2: #33393b;
+            --brain-dot: #d5d2c9;
+            --brain-ink: #a9b0ad;
+        }
+        html[data-theme="light"] {
+            --brain-fill: #e4e2dc;
+            --brain-fill2: #d8d8d2;
+            --brain-dot: #59635f;
+            --brain-ink: #59635f;
+        }
+        html, body { min-height: 100%; }
+        body { min-height: 100dvh; }
+        .layout { width: min(100%, 1560px); min-height: 100dvh; }
+        main { min-height: 100dvh; }
+        .topbar { position: sticky; top: 0; z-index: 12; min-width: 0; }
+        .top-actions { min-width: 0; gap: clamp(6px, 1vw, 14px); }
+        .top-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .conversation { width: min(820px, 100%); min-height: 0; flex: 1; margin-inline: auto; }
+        .messages { overscroll-behavior: contain; }
+        .composer textarea { font-size: 16px; }
+        .sidebar-toggle { flex: none; font-size: 18px; line-height: 1; }
+        .sidebar-toggle:focus-visible, .new-chat:focus-visible, .theme-btn:focus-visible,
+        .language-btn:focus-visible, .logout-btn:focus-visible, .composer button:focus-visible {
+            outline: 3px solid var(--accent); outline-offset: 2px;
+        }
+        .layout.sidebar-collapsed .sidebar { width: 64px; }
+        .layout.sidebar-collapsed .brand-icon { flex: none; }
+        .visual {
+            height: clamp(168px, 23vh, 214px);
+            background: radial-gradient(ellipse at 50% 55%, color-mix(in srgb, var(--brain-ink) 8%, var(--bg)), var(--bg) 72%);
+        }
+        .brain-art { width: min(300px, 48vw); height: auto; filter: none; animation: brain-float 8s ease-in-out infinite; }
+        .brain-outline { fill: var(--brain-fill); stroke: var(--brain-ink); }
+        .brain-half { fill: var(--brain-fill2); stroke: var(--brain-ink); opacity: .72; }
+        .brain-fold { stroke: var(--brain-ink); opacity: .72; }
+        .brain-shine, .brain-spark { display: none; }
+        .neuron-link { stroke: var(--brain-ink); opacity: .65; animation-duration: 8s; }
+        .neuron { fill: var(--brain-dot); stroke: var(--brain-ink); animation-duration: 4.2s; }
+        .thought-ring { stroke: var(--brain-ink); opacity: .2; animation-duration: 9s; }
+        @keyframes brain-float { 0%,100% { transform: translateY(1px); } 50% { transform: translateY(-4px); } }
+        .sidebar-scrim[hidden] { display: none; }
+        @media (max-width: 1024px) {
+            .layout { grid-template-columns: 240px minmax(0, 1fr); }
+            .layout.sidebar-collapsed { grid-template-columns: 64px minmax(0, 1fr); }
+            .topbar { padding-inline: 18px; }
+            .conversation { padding-inline: clamp(18px, 4vw, 42px); }
+        }
+        @media (max-width: 800px) {
+            .layout, .layout.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+            .sidebar { inset: 56px auto 0 0; width: min(320px, 86vw); height: calc(100dvh - 56px); }
+            html[dir="rtl"] .sidebar { inset: 56px 0 0 auto; }
+            .sidebar-scrim:not([hidden]) {
+                display: block; position: fixed; inset: 56px 0 0; z-index: 19;
+                width: 100%; height: calc(100dvh - 56px); border: 0; background: #0008;
+            }
+            .visual { height: clamp(156px, 21vh, 190px); }
+            .brain-art { width: min(245px, 66vw); }
+            .conversation { width: min(820px, 100%); padding: 18px clamp(14px, 4vw, 28px) max(18px, env(safe-area-inset-bottom)); min-height: calc(100dvh - 230px); }
+            .turn { max-width: min(94%, 680px); }
+        }
+        @media (max-width: 560px) {
+            .topbar { min-height: 56px; height: auto; padding: 8px 10px; gap: 8px; }
+            .top-title, #accountEmail, #statusText { display: none; }
+            .top-actions { margin-inline-start: auto; gap: 6px; }
+            .theme-btn, .language-btn, .logout-btn { min-height: 36px; padding: 6px 9px; font-size: 11px; white-space: nowrap; }
+            .visual { height: 164px; }
+            .brain-art { width: min(190px, 56vw); }
+            .visual-caption { inset: auto 10px 7px; max-width: none; text-align: center; font-size: 10px; }
+            .visual-caption small { display: none; }
+            .conversation { padding: 14px 12px max(14px, env(safe-area-inset-bottom)); min-height: calc(100dvh - 220px); }
+            .welcome h2 { font-size: clamp(24px, 7vw, 31px); }
+            .composer { padding: 8px; border-radius: 14px; }
+            .composer textarea { min-height: 46px; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .brain-art, .neuron, .neuron-link, .thought-ring { animation: none !important; }
+        }
     </style>
 </head>
 
@@ -851,6 +932,7 @@
         </div>
     </section>
     <div class="layout" id="appLayout" hidden>
+        <button class="sidebar-scrim" id="sidebarScrim" type="button" aria-label="Close conversations" hidden></button>
         <aside class="sidebar" id="sidebar">
             <div class="brand">
                 <span class="brand-icon">∿</span>
@@ -893,7 +975,7 @@
                 </div>
             </header>
 
-            <section class="visual" aria-label="An animated, colorful brain with neural connections">
+            <section class="visual" aria-label="A quiet animated illustration of a brain and neural connections">
                 <svg class="brain-art" viewBox="0 0 300 218" role="img" aria-hidden="true">
                     <defs>
                         <linearGradient id="brainShell" x1=".12" y1=".08" x2=".88" y2=".95"><stop stop-color="var(--brain-a)"/><stop offset=".48" stop-color="var(--brain-b)"/><stop offset="1" stop-color="var(--brain-c)"/></linearGradient>
@@ -1580,12 +1662,21 @@
 
             const loading = addMessage(language === 'ar' ? 'أفكّر…' : 'Thinking…', 'bot', false);
             loading.querySelector('.bubble').classList.add('thinking');
+            const controller = new AbortController();
+            const progressTimer = setTimeout(() => {
+                if (!loading.isConnected) return;
+                loading.querySelector('.bubble').textContent = language === 'ar'
+                    ? 'ما زلت أبحث عن إجابة مناسبة…'
+                    : 'Still working through your question…';
+            }, 12000);
+            const requestTimer = setTimeout(() => controller.abort(), 90000);
 
             try {
                 const response = await fetch('/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ message, thread_id: threadId })
+                    body: JSON.stringify({ message, thread_id: threadId }),
+                    signal: controller.signal
                 });
 
                 const responseText = await response.text();
@@ -1606,6 +1697,11 @@
                     if (response.status === 429) {
                         input.value = message;
                         updateTokenMeter();
+                    }
+                    if (response.status === 504) {
+                        throw new Error(language === 'ar'
+                            ? 'استغرق إعداد الرد وقتاً أطول من المعتاد. حاول مرة أخرى.'
+                            : 'The reply took too long. Please try again.');
                     }
                     const serviceError = language === 'ar'
                         ? 'الخدمة غير متاحة مؤقتاً. انتظر قليلاً ثم حاول إرسال رسالتك مرة أخرى.'
@@ -1636,11 +1732,18 @@
                 transcript.push({ text: data.reply, role: 'bot' });
                 saveConversation();
             } catch (error) {
-                await refreshDailyTokenUsage().catch(() => {});
+                // Never let a secondary usage refresh keep the failed reply stuck on “Thinking…”.
+                refreshDailyTokenUsage().catch(() => {});
                 loading.querySelector('.bubble').textContent =
-                    error.message || 'Could not connect. Please try again.';
+                    error.name === 'AbortError'
+                        ? (language === 'ar'
+                            ? 'انتهت مهلة الطلب. حاول مرة أخرى، وإذا تكرر ذلك أعد تحميل الصفحة.'
+                            : 'This reply timed out. Please try again; reload the page if it keeps happening.')
+                        : (error.message || 'Could not connect. Please try again.');
                 loading.querySelector('.bubble').classList.add('error');
             } finally {
+                clearTimeout(progressTimer);
+                clearTimeout(requestTimer);
                 busy = false;
                 updateTokenMeter();
                 input.focus();
@@ -1677,9 +1780,11 @@
 
         const sidebar = document.getElementById('sidebar');
         const sidebarToggle = document.getElementById('mobileMenu');
+        const sidebarScrim = document.getElementById('sidebarScrim');
         const layout = document.querySelector('.layout');
         function syncSidebar() {
-            if (window.innerWidth <= 800) {
+            const isMobile = window.innerWidth <= 800;
+            if (isMobile) {
                 layout.classList.remove('sidebar-collapsed');
             } else {
                 sidebar.classList.remove('open');
@@ -1688,18 +1793,31 @@
                 layout.classList.toggle('sidebar-collapsed', collapsed);
             }
             const collapsed = layout.classList.contains('sidebar-collapsed');
-            sidebarToggle.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
-            sidebarToggle.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+            const open = isMobile && sidebar.classList.contains('open');
+            sidebarScrim.hidden = !open;
+            sidebarToggle.textContent = open ? '×' : (collapsed ? '☷' : '☰');
+            sidebarToggle.setAttribute('aria-expanded', String(isMobile ? open : !collapsed));
+            sidebarToggle.setAttribute('aria-label', isMobile
+                ? (open ? 'Close conversations' : 'Open conversations')
+                : (collapsed ? 'Expand conversations' : 'Collapse conversations'));
+            sidebarToggle.title = isMobile
+                ? (open ? 'Close conversations' : 'Open conversations')
+                : (collapsed ? 'Expand conversations' : 'Collapse conversations');
         }
         sidebarToggle.addEventListener('click', () => {
             if (window.innerWidth <= 800) {
                 sidebar.classList.toggle('open');
+                syncSidebar();
             } else {
                 const collapsed = !layout.classList.contains('sidebar-collapsed');
                 layout.classList.toggle('sidebar-collapsed', collapsed);
                 try { localStorage.setItem('perspective-sidebar-collapsed', String(collapsed)); } catch { }
                 syncSidebar();
             }
+        });
+        sidebarScrim.addEventListener('click', () => {
+            sidebar.classList.remove('open');
+            syncSidebar();
         });
         window.addEventListener('resize', syncSidebar);
         syncSidebar();
@@ -1715,6 +1833,7 @@
                 !mobileMenu.contains(event.target)
             ) {
                 sidebar.classList.remove('open');
+                syncSidebar();
             }
         });
 
