@@ -869,9 +869,10 @@
         .brain-half { fill: var(--brain-fill2); stroke: var(--brain-ink); opacity: .72; }
         .brain-fold { stroke: var(--brain-ink); opacity: .72; }
         .brain-shine, .brain-spark { display: none; }
-        .neuron-link { stroke: var(--brain-ink); opacity: .65; animation-duration: 8s; }
-        .neuron { fill: var(--brain-dot); stroke: var(--brain-ink); animation-duration: 4.2s; }
-        .thought-ring { stroke: var(--brain-ink); opacity: .2; animation-duration: 9s; }
+        .neuron-link, .neuron, .thought-ring { display: none; }
+        .brain-outline { fill: var(--brain-fill); stroke: var(--brain-ink); stroke-width: 2.3; }
+        .brain-half { fill: var(--brain-fill2); stroke: var(--brain-ink); opacity: .7; }
+        .brain-fold { stroke-width: 2.2; opacity: .78; }
         @keyframes brain-float { 0%,100% { transform: translateY(1px); } 50% { transform: translateY(-4px); } }
         .sidebar-scrim[hidden] { display: none; }
         @media (max-width: 1024px) {
@@ -895,9 +896,15 @@
         }
         @media (max-width: 560px) {
             .topbar { min-height: 56px; height: auto; padding: 8px 10px; gap: 8px; }
-            .top-title, #accountEmail, #statusText { display: none; }
-            .top-actions { margin-inline-start: auto; gap: 6px; }
-            .theme-btn, .language-btn, .logout-btn { min-height: 36px; padding: 6px 9px; font-size: 11px; white-space: nowrap; }
+            .top-brand { gap: 7px; flex: 1; }
+            .top-title { display: block; max-width: 108px; font-size: 10px; letter-spacing: 0; line-height: 1.2; white-space: normal; }
+            #accountEmail, #statusText { display: none; }
+            .top-actions { margin-inline-start: auto; gap: 5px; }
+            .theme-btn, .language-btn, .logout-btn { min-height: 36px; padding: 6px 8px; font-size: 11px; white-space: nowrap; }
+            .theme-btn { width: 36px; padding: 0; font-size: 0; }
+            .theme-btn::after { content: '◐'; font-size: 16px; }
+            .logout-btn { width: 36px; padding: 0; font-size: 0; }
+            .logout-btn::after { content: '↪'; font-size: 16px; }
             .visual { height: 164px; }
             .brain-art { width: min(190px, 56vw); }
             .visual-caption { inset: auto 10px 7px; max-width: none; text-align: center; font-size: 10px; }
@@ -910,6 +917,9 @@
         @media (prefers-reduced-motion: reduce) {
             .brain-art, .neuron, .neuron-link, .thought-ring { animation: none !important; }
         }
+        .top-brand { min-width: 0; display: flex; align-items: center; gap: 12px; flex: 1; }
+        .topbar { justify-content: flex-start; gap: 12px; }
+        .top-title { flex: none; }
     </style>
 </head>
 
@@ -962,8 +972,10 @@
 
         <main>
             <header class="topbar">
-                <button class="sidebar-toggle" id="mobileMenu" type="button" aria-label="Collapse conversations" title="Collapse conversations">☰</button>
-                <div class="top-title" id="topTitle">MICRO PSYCHOLOGY · REFLECTION</div>
+                <div class="top-brand">
+                    <button class="sidebar-toggle" id="mobileMenu" type="button" aria-label="Collapse conversations" title="Collapse conversations">☰</button>
+                    <div class="top-title" id="topTitle">MICRO PSYCHOLOGY · REFLECTION</div>
+                </div>
                 <div class="top-actions">
                     <span class="status" id="statusText">Here with you</span>
                     <span class="status" id="accountEmail"></span>

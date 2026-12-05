@@ -512,21 +512,30 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
     if owned is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     usage_date = reserve_daily_input_tokens(user["id"], estimate_tokens(text))
+    chat_logger = logging.getLogger("uvicorn.error")
+    chat_logger.info("Starting chat generation for user_id=%s", user["id"])
+    if not CHAT_EXECUTION_LOCK.acquire(timeout=3):
+        raise HTTPException(
+            status_code=503,
+            detail="A previous reply is still finishing. Please wait a few seconds and try again.",
+            headers={"Retry-After": "5"},
+        )
     try:
-        with CHAT_EXECUTION_LOCK:
-            reply = run_turn(text, thread_id=req.thread_id)
+        reply = run_turn(text, thread_id=req.thread_id)
     except ResponseLimitError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except TokenLimitError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
-        logging.getLogger("uvicorn.error").exception("Chat generation failed")
+        chat_logger.exception("Chat generation failed")
         if "timeout" in str(exc).casefold() or "timed out" in str(exc).casefold():
             raise HTTPException(
                 status_code=504,
                 detail="The reply took too long. Please try again.",
             ) from exc
         raise HTTPException(status_code=502, detail="The reply could not be completed. Please try again.") from exc
+    finally:
+        CHAT_EXECUTION_LOCK.release()
     now = int(time.time())
     title = owned["title"]
     if title == "New reflection":

@@ -186,7 +186,7 @@ Use the reference books as background for your reasoning:
 - Thinking, Fast and Slow can help explain intuition, uncertainty, and common thinking biases.
 - Psychology 2e provides a broad introduction to psychology, including its history, major schools, researchers, concepts, and methods.
 
-For direct psychology questions, call consult_psychology_book before answering. For history or broad academic psychology, set source='psychology_2e_clean'; for a concept covered by a focused book, use its matching source; compare sources only when the user asks for a comparison or the distinction matters. For a requested practical exercise, use find_concrete_exercise, which searches only the applied-skills books. Use no more than two retrieval calls total per turn. The reference index is in English: for Arabic questions, search with concise English psychology terms, then answer naturally in Arabic. Do not invent book claims or exercises. Explain what a concept means and, when useful, why it matters or how it differs from another idea. Treat historical theories as history, not automatically as current scientific consensus; distinguish established findings from debate and uncertainty. Name a book or historical figure when attribution helps the user learn. In personal reflection, avoid forcing a lesson into every reply.
+For direct psychology questions, call consult_psychology_book before answering. For history or broad academic psychology, set source='psychology_2e_clean'; for a concept covered by a focused book, use its matching source; compare sources only when the user asks for a comparison or the distinction matters. For a requested practical exercise, use find_concrete_exercise, which searches only the applied-skills books. Make one focused retrieval call per turn and answer from those passages. The reference index is in English: for Arabic questions, search with concise English psychology terms, then answer naturally in Arabic. Do not invent book claims or exercises. Explain what a concept means and, when useful, why it matters or how it differs from another idea. Treat historical theories as history, not automatically as current scientific consensus; distinguish established findings from debate and uncertainty. Name a book or historical figure when attribution helps the user learn. In personal reflection, avoid forcing a lesson into every reply.
 
 RESPONSE GUIDELINES
 - First respond to the specific situation and feeling the user described.
@@ -285,7 +285,7 @@ llm = ChatOpenAI(
     base_url="https://openrouter.ai/api/v1",
     temperature=0.2,
     max_tokens=MAX_OUTPUT_TOKENS,
-    timeout=30,
+    timeout=15,
     max_retries=0,
 )
 
@@ -400,7 +400,9 @@ agent = create_react_agent(
 
 
 def run_turn(message: str, thread_id: str) -> str:
-    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 12}
+    # One focused retrieval and a final response should be enough for a direct question.
+    # A low ceiling keeps repeated tool calls from holding the chat lock indefinitely.
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 4}
     previous_message_ids = set()
     try:
         snapshot = agent.get_state(config)
