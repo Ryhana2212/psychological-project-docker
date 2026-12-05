@@ -8,6 +8,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, time as datetime_time, timedelta
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 from argon2 import PasswordHasher
@@ -28,6 +29,9 @@ from agent_core import (
     estimate_tokens,
     run_turn,
 )
+
+# Serialize agent runs on the 512 MB Render instance to avoid concurrent model loads.
+CHAT_EXECUTION_LOCK = Lock()
 
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV in {"prod", "production"}
@@ -508,7 +512,8 @@ def chat(req: ChatRequest, user: dict = Depends(current_user)):
         raise HTTPException(status_code=404, detail="Conversation not found.")
     usage_date = reserve_daily_input_tokens(user["id"], estimate_tokens(text))
     try:
-        reply = run_turn(text, thread_id=req.thread_id)
+        with CHAT_EXECUTION_LOCK:
+            reply = run_turn(text, thread_id=req.thread_id)
     except ResponseLimitError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     except TokenLimitError as exc:

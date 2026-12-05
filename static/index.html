@@ -1588,7 +1588,13 @@
                     body: JSON.stringify({ message, thread_id: threadId })
                 });
 
-                const data = await response.json();
+                const responseText = await response.text();
+                let data = {};
+                try {
+                    data = responseText ? JSON.parse(responseText) : {};
+                } catch (_) {
+                    // Proxies and crashed services can return HTML or an empty body.
+                }
                 if (!response.ok) {
                     if (response.status === 413) {
                         input.value = message;
@@ -1601,7 +1607,17 @@
                         input.value = message;
                         updateTokenMeter();
                     }
-                    throw new Error(data.detail || 'The message could not be sent. Please try again.');
+                    const serviceError = language === 'ar'
+                        ? 'الخدمة غير متاحة مؤقتاً. انتظر قليلاً ثم حاول إرسال رسالتك مرة أخرى.'
+                        : 'The service is temporarily unavailable. Please wait a moment, then try your message again.';
+                    throw new Error(data.detail || (response.status >= 500
+                        ? serviceError
+                        : 'The message could not be sent. Please try again.'));
+                }
+                if (!data || typeof data.reply !== 'string') {
+                    throw new Error(language === 'ar'
+                        ? 'وصل رد غير صالح من الخادم. انتظر قليلاً ثم حاول مرة أخرى.'
+                        : 'The server returned an invalid reply. Please wait a moment and try again.');
                 }
 
                 threadId = data.thread_id;
