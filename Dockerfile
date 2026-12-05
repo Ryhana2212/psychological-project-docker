@@ -9,7 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy app code and pre-built Chroma vector store
-COPY agent_core.py app.py fastembed_embeddings.py ./
+COPY agent_core.py app.py ./
 COPY static ./static
 COPY chroma_psych_db ./chroma_psych_db
 

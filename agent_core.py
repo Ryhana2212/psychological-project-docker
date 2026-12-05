@@ -1,6 +1,5 @@
 import os
 from dotenv import load_dotenv, find_dotenv
-import chromadb
 from langchain_core.messages.utils import trim_messages
 from langchain_core.tools import tool
 from langgraph.prebuilt import create_react_agent
@@ -12,7 +11,6 @@ from contextlib import contextmanager
 from langchain_core.messages import RemoveMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.sqlite import SqliteSaver
-from fastembed_embeddings import embed_query
 
 load_dotenv(find_dotenv(), override=False)
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -23,9 +21,68 @@ CHROMA_PATH = os.getenv("CHROMA_PATH")
 if not CHROMA_PATH:
     raise RuntimeError("Missing CHROMA_PATH in the environment.")
 COLLECTION_NAME = "psychology_books_v4"
+CHROMA_DB = Path(CHROMA_PATH) / "chroma.sqlite3"
+_SEARCH_STOP_WORDS = {
+    "about", "after", "again", "also", "and", "are", "because", "been", "before",
+    "being", "between", "both", "but", "can", "could", "does", "doing", "down",
+    "each", "for", "from", "had", "has", "have", "here", "how", "into", "its",
+    "just", "more", "most", "not", "now", "only", "other", "our", "out", "over",
+    "same", "should", "some", "such", "than", "that", "the", "their", "them",
+    "then", "there", "these", "they", "this", "those", "through", "too", "under",
+    "very", "was", "were", "what", "when", "where", "which", "who", "why", "will",
+    "with", "would", "you", "your",
+}
+if not CHROMA_DB.is_file():
+    raise RuntimeError(f"Chroma database not found: {CHROMA_DB}")
 
-client = chromadb.PersistentClient(path=CHROMA_PATH)
-collection = client.get_collection(name=COLLECTION_NAME)
+
+def _fts_search(query: str, *, source: str = "", category: str = "", limit: int = 4):
+    """Search Chroma's existing FTS5 index without loading an embedding model."""
+    terms = list(dict.fromkeys(
+        term for term in re.findall(r"[\w]{3,}", query, flags=re.UNICODE)
+        if term.casefold() not in _SEARCH_STOP_WORDS
+    ))
+    if not terms:
+        return []
+    # Quoting each token prevents user text from becoming FTS query syntax.
+    match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:24])
+    filters = ["embedding_fulltext_search MATCH ?"]
+    parameters: list[object] = [match_query]
+    if source:
+        filters.append("rowid IN (SELECT id FROM embedding_metadata WHERE key = 'source' AND string_value = ?)")
+        parameters.append(source)
+    if category:
+        filters.append("rowid IN (SELECT id FROM embedding_metadata WHERE key = 'category' AND string_value = ?)")
+        parameters.append(category)
+    parameters.append(limit)
+    sql = f"""
+        WITH ranked AS (
+            SELECT rowid, bm25(embedding_fulltext_search) AS score
+            FROM embedding_fulltext_search
+            WHERE {' AND '.join(filters)}
+            ORDER BY score
+            LIMIT ?
+        )
+        SELECT ranked.rowid, f.string_value AS document,
+               MAX(CASE WHEN m.key = 'source' THEN m.string_value END) AS source,
+               MAX(CASE WHEN m.key = 'category' THEN m.string_value END) AS category,
+               MAX(CASE WHEN m.key = 'h1' THEN m.string_value END) AS h1,
+               MAX(CASE WHEN m.key = 'h2' THEN m.string_value END) AS h2,
+               ranked.score
+        FROM ranked
+        JOIN embedding_fulltext_search AS f ON f.rowid = ranked.rowid
+        LEFT JOIN embedding_metadata AS m ON m.id = f.rowid
+        GROUP BY ranked.rowid
+        ORDER BY ranked.score
+    """
+    # The source database is read-only; search can never mutate the book index.
+    with sqlite3.connect(CHROMA_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=10) as connection:
+        rows = connection.execute(sql, parameters).fetchall()
+    return [
+        {"document": row[1], "source": row[2] or "", "category": row[3] or "",
+         "h1": row[4] or "", "h2": row[5] or ""}
+        for row in rows
+    ]
 
 # This database file stays on disk when the app or computer restarts.
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -129,7 +186,7 @@ Use the reference books as background for your reasoning:
 - Thinking, Fast and Slow can help explain intuition, uncertainty, and common thinking biases.
 - Psychology 2e provides a broad introduction to psychology, including its history, major schools, researchers, concepts, and methods.
 
-For direct psychology questions, call consult_psychology_book before answering. For history or broad academic psychology, set source='psychology_2e_clean'; for a concept covered by a focused book, use its matching source; compare sources only when the user asks for a comparison or the distinction matters. For a requested practical exercise, use find_concrete_exercise, which searches only the applied-skills books. Use no more than two retrieval calls total per turn. Do not invent book claims or exercises. Explain what a concept means and, when useful, why it matters or how it differs from another idea. Treat historical theories as history, not automatically as current scientific consensus; distinguish established findings from debate and uncertainty. Name a book or historical figure when attribution helps the user learn. In personal reflection, avoid forcing a lesson into every reply.
+For direct psychology questions, call consult_psychology_book before answering. For history or broad academic psychology, set source='psychology_2e_clean'; for a concept covered by a focused book, use its matching source; compare sources only when the user asks for a comparison or the distinction matters. For a requested practical exercise, use find_concrete_exercise, which searches only the applied-skills books. Use no more than two retrieval calls total per turn. The reference index is in English: for Arabic questions, search with concise English psychology terms, then answer naturally in Arabic. Do not invent book claims or exercises. Explain what a concept means and, when useful, why it matters or how it differs from another idea. Treat historical theories as history, not automatically as current scientific consensus; distinguish established findings from debate and uncertainty. Name a book or historical figure when attribution helps the user learn. In personal reflection, avoid forcing a lesson into every reply.
 
 RESPONSE GUIDELINES
 - First respond to the specific situation and feeling the user described.
@@ -171,7 +228,8 @@ def _format_hits(docs, metas, max_chars: int = 700) -> str:
 @tool
 def consult_psychology_book(query: str, source: str = "") -> str:
     """Search indexed psychology books for concepts, history, research, and reflection.
-    Use a focused query. For psychology history, set source='psychology_2e_clean'.
+    Use a concise English query, including for Arabic user messages, because the index is in English.
+    For psychology history, set source='psychology_2e_clean'.
     Other optional sources: 'mind_over_mood_clean', 'dbt_clean',
     'thinking_fast_and_slow_clean', or 'motivational_interviewing_clean'.
     """
@@ -182,28 +240,43 @@ def consult_psychology_book(query: str, source: str = "") -> str:
         "motivational_interviewing_clean",
         "psychology_2e_clean",
     }
-    where = {"source": source} if source in CLEAN_SOURCE_LABELS else None
-    res = collection.query(query_embeddings=[embed_query(query)], n_results=4, where=where)
-    docs = (res.get("documents") or [[]])[0]
-    metas = (res.get("metadatas") or [[]])[0]
-    return _format_hits(docs, metas)
+    selected_source = source if source in CLEAN_SOURCE_LABELS else ""
+    subqueries = [part.strip() for part in re.split(
+        r"[?؟;\n]+|\s+and\s+(?=(?:what|who|how|why|when|where|which)\b)",
+        query,
+        flags=re.IGNORECASE,
+    ) if part.strip()]
+    hits = []
+    seen = set()
+    for part in subqueries[:3]:
+        for hit in _fts_search(part, source=selected_source, limit=2):
+            key = hit["document"]
+            if key not in seen:
+                seen.add(key)
+                hits.append(hit)
+    if len(hits) < 4:
+        for hit in _fts_search(query, source=selected_source, limit=4):
+            key = hit["document"]
+            if key not in seen:
+                seen.add(key)
+                hits.append(hit)
+            if len(hits) == 4:
+                break
+    hits = hits[:4]
+    return _format_hits(
+        [hit["document"] for hit in hits], hits
+    )
 
 @tool
 def find_concrete_exercise(situation: str) -> str:
     """Retrieve an applied CBT or DBT exercise, including its usable steps."""
-    res = collection.query(
-        query_embeddings=[embed_query(
-            f"Applied CBT or DBT exercise with instructions and steps for: {situation}. "
-            "For procrastination or difficulty starting study/work, prioritize behavioral activation, activity scheduling, "
-            "breaking a task into a small first action, and planning when and where to do it. Return worksheet prompts or steps, not only theory."
-        )],
-        n_results=4,
-        where={"category": "therapy_tools"},
+    exercise_query = (
+        f"Applied CBT or DBT exercise with instructions and steps for: {situation}. "
+        "For procrastination or difficulty starting study/work, prioritize behavioral activation, activity scheduling, "
+        "breaking a task into a small first action, and planning when and where to do it. Return worksheet prompts or steps, not only theory."
     )
-
-    docs = (res.get("documents") or [[]])[0]
-    metas = (res.get("metadatas") or [[]])[0]
-    return _format_hits(docs, metas, max_chars=1400)
+    hits = _fts_search(exercise_query, category="therapy_tools", limit=4)
+    return _format_hits([hit["document"] for hit in hits], hits, max_chars=1400)
 
 
 llm = ChatOpenAI(
